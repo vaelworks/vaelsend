@@ -1151,16 +1151,35 @@ impl AttemptOutcome {
         }
     }
 
-    /// Returns whether a rejection is classified retryable: HTTP 429 or a
-    /// 5xx other than 501/505 (endpoint/protocol incapability).
+    /// Returns whether a rejection is *definitively* retryable without a
+    /// duplicate-risk policy: HTTP 429 only (the destination refused the
+    /// work before processing it). 5xx rejections are not retryable by
+    /// this measure — see [`Self::is_ambiguous_5xx`]; the ledger treats
+    /// them as ambiguous unless its `allow_ambiguous_5xx_retry` policy
+    /// explicitly opts in.
     #[must_use]
-    pub fn rejection_is_retryable(&self) -> bool {
+    pub const fn rejection_is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Rejected {
+                http_status: 429,
+                ..
+            }
+        )
+    }
+
+    /// Returns whether this outcome is one of the ambiguous 5xx class:
+    /// a 5xx answer other than 501/505 (endpoint/protocol incapability,
+    /// which is a definitive refusal). The destination may have accepted
+    /// and processed the notification before failing, so by default the
+    /// ledger records these as `unknown` — never auto-retried, failed
+    /// over, or replayed — unless the operator configured the explicit
+    /// duplicate-risk opt-in (`LedgerConfig::allow_ambiguous_5xx_retry`).
+    #[must_use]
+    pub fn is_ambiguous_5xx(&self) -> bool {
         match self {
             Self::Rejected { http_status, .. } => {
-                *http_status == 429
-                    || ((500..600).contains(http_status)
-                        && *http_status != 501
-                        && *http_status != 505)
+                (500..600).contains(http_status) && *http_status != 501 && *http_status != 505
             }
             _ => false,
         }
@@ -1239,6 +1258,71 @@ impl UnknownResolution {
             Self::ConfirmedAccepted => "confirmed_accepted",
             Self::ConfirmedNotDelivered => "confirmed_not_delivered",
         }
+    }
+}
+
+/// Evidence an operator must supply before an ambiguous (`unknown`)
+/// delivery may be reconciled. There is deliberately no evidence-free
+/// reconcile path: a database lease cannot fence an external request, so
+/// an expired/paused worker may still send after its lease lapses. The
+/// operator must first make the original worker quiescent (stopped,
+/// drained, or otherwise positively prevented from sending — lease
+/// expiry alone is *not* quiescence), then reconcile from evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationEvidence {
+    /// Attestation that the original worker is quiescent: it cannot
+    /// start a new send for this delivery (process stopped/drained,
+    /// credentials revoked, or equivalent positive control). Must be
+    /// `true`; reconciliation is refused otherwise.
+    pub worker_quiesced: bool,
+    /// Reference to the evidence consulted (for example a provider
+    /// status-log / receipt query id): 1–128 printable ASCII characters
+    /// without spaces. Stored in audit metadata; never a secret.
+    pub evidence_ref: String,
+    /// Provider receipt/message id observed in the evidence, when the
+    /// resolution relies on one. Bounded opaque token, validated like
+    /// a provider id.
+    pub provider_receipt_id: Option<String>,
+}
+
+impl ReconciliationEvidence {
+    /// Creates evidence with an explicit quiescence attestation and
+    /// evidence reference.
+    #[must_use]
+    pub fn new(worker_quiesced: bool, evidence_ref: impl Into<String>) -> Self {
+        Self {
+            worker_quiesced,
+            evidence_ref: evidence_ref.into(),
+            provider_receipt_id: None,
+        }
+    }
+
+    /// Attaches a provider receipt id observed in the evidence.
+    #[must_use]
+    pub fn with_provider_receipt(mut self, provider_receipt_id: impl Into<String>) -> Self {
+        self.provider_receipt_id = Some(provider_receipt_id.into());
+        self
+    }
+
+    /// Validates the evidence: quiescence must be attested and the
+    /// reference (and any receipt id) must be a bounded safe token.
+    pub fn validate(&self) -> LedgerResult<()> {
+        if !self.worker_quiesced {
+            return Err(LedgerError::validation(
+                "worker_not_quiesced",
+                "reconciliation requires the original worker to be quiescent first",
+            ));
+        }
+        let valid_ref = !self.evidence_ref.is_empty()
+            && self.evidence_ref.len() <= 128
+            && self.evidence_ref.bytes().all(|b| b.is_ascii_graphic());
+        if !valid_ref {
+            return Err(LedgerError::validation(
+                "invalid_evidence_ref",
+                "evidence reference must be 1-128 printable characters without spaces",
+            ));
+        }
+        validate_provider_id(self.provider_receipt_id.as_deref())
     }
 }
 

@@ -23,7 +23,8 @@ use crate::ledger::{
 };
 use crate::model::{
     ArchiveBatch, DeliveryStatus, NotificationMode, NotificationStatus, PayloadPruneReport,
-    PruneReport, RecoveredLease, UnknownResolution, validate_actor, validate_reason,
+    PruneReport, ReconciliationEvidence, RecoveredLease, UnknownResolution, validate_actor,
+    validate_reason,
 };
 
 fn validation(code: &'static str, message: &'static str) -> LedgerError {
@@ -237,17 +238,26 @@ impl crate::Ledger {
     /// `ConfirmedNotDelivered` returns it to `pending` for one safe,
     /// explicitly reconciled attempt. The attempt row keeps its
     /// ambiguous history; the decision is recorded in audit metadata
-    /// with the actor and reason.
+    /// with the actor, reason, and evidence reference.
+    ///
+    /// There is no evidence-free path: `evidence` must attest that the
+    /// original worker is quiescent (positively prevented from sending)
+    /// — lease expiry alone is not quiescence, because a paused worker
+    /// can resume after expiry and its in-flight or later request
+    /// cannot be fenced by the database. Reconciliation without that
+    /// attestation is refused with `worker_not_quiesced`.
     pub async fn reconcile_unknown(
         &self,
         delivery_id: &str,
         resolution: UnknownResolution,
         actor: &str,
         reason: &str,
+        evidence: &ReconciliationEvidence,
     ) -> LedgerResult<crate::model::DeliveryRecord> {
         validate_record_id(delivery_id)?;
         validate_actor(actor)?;
         validate_reason(reason)?;
+        evidence.validate()?;
         let mut session = self
             .pool
             .acquire_sqlite_async()
@@ -258,7 +268,7 @@ impl crate::Ledger {
             .await
             .map_err(LedgerError::from_db)?;
         let result = self
-            .reconcile_inner(&mut *tx, delivery_id, resolution, actor, reason)
+            .reconcile_inner(&mut *tx, delivery_id, resolution, actor, reason, evidence)
             .await;
         match result {
             Ok(delivery) => {
@@ -279,6 +289,7 @@ impl crate::Ledger {
         resolution: UnknownResolution,
         actor: &str,
         reason: &str,
+        evidence: &ReconciliationEvidence,
     ) -> LedgerResult<crate::model::DeliveryRecord> {
         let now_ms = self.now_ms();
         let delivery = load_delivery(tx, delivery_id).await?;
@@ -314,7 +325,12 @@ impl crate::Ledger {
                 .delivery(delivery.id.clone())
                 .destination(delivery.destination.clone())
                 .detail(resolution.as_str())
-                .metadata(serde_json::json!({"reason": reason})),
+                .metadata(serde_json::json!({
+                    "reason": reason,
+                    "worker_quiesced": true,
+                    "evidence_ref": evidence.evidence_ref,
+                    "provider_receipt_id": evidence.provider_receipt_id,
+                })),
             now_ms,
         )
         .await?;
@@ -477,11 +493,15 @@ impl crate::Ledger {
     }
 
     /// Exports a metadata-only archive batch of terminal notifications
-    /// completed at or before `eligible_before_ms`.
+    /// completed at or before `eligible_before_ms`, further capped by
+    /// the metadata retention floor (`now - metadata_retention_ms`):
+    /// the caller's cutoff can only narrow eligibility, never widen it
+    /// past the retention window that protects idempotency replay.
     ///
     /// Eligibility (rechecked at prune time): all deliveries terminal,
     /// notification status one of `completed/partial/failed/dead_letter`
-    /// (never `unknown`), and `completed_at_ms <= eligible_before_ms`.
+    /// (never `unknown`), and `completed_at_ms` at or before both the
+    /// batch cutoff and the retention floor.
     /// The batch contains no payload plaintext or ciphertext and carries
     /// a SHA-256 digest thieves/tampering cannot silently alter.
     pub async fn export_archive(
@@ -505,6 +525,15 @@ impl crate::Ledger {
             .begin_immediate_async()
             .await
             .map_err(LedgerError::from_db)?;
+        // The metadata retention floor is enforced independently of the
+        // caller's cutoff: nothing completed within
+        // `retention.metadata_retention_ms` of now is exportable (and the
+        // prune re-checks the same floor), protecting the idempotency
+        // replay window even if a caller passes a far-future cutoff.
+        let retention_cutoff = self
+            .now_ms()
+            .saturating_sub(self.config.retention.metadata_retention_ms);
+        let eligible_before_ms = eligible_before_ms.min(retention_cutoff);
         let result: LedgerResult<ArchiveBatch> = async {
             let rows = tx_all(
                 &mut *tx,
@@ -541,9 +570,13 @@ impl crate::Ledger {
         result
     }
 
-    /// Deletes an exported archive's rows after re-verifying the digest
-    /// and re-checking every notification's eligibility in the prune
-    /// transaction. Any mismatch or newly ineligible row aborts the
+    /// Deletes an exported archive's rows after re-verifying the digest,
+    /// re-checking every notification's eligibility (including the
+    /// metadata retention floor, independently of the batch cutoff) in
+    /// the prune transaction, and rebuilding + comparing the exact
+    /// current notification/delivery/attempt/audit records against the
+    /// exported ones. Any mismatch (stale archive — e.g. a replay
+    /// completed again after export) or newly ineligible row aborts the
     /// whole prune (no partial deletion). Writes one `retention_pruned`
     /// audit event (not itself counted in the report).
     pub async fn prune_archived(
@@ -584,6 +617,97 @@ impl crate::Ledger {
         }
     }
 
+    /// Eligibility + exact-record verification for one archived
+    /// notification, inside the prune transaction (see
+    /// [`Self::prune_archived`]).
+    async fn verify_archived_notification_tx(
+        tx: &mut (dyn Transaction<'_> + '_),
+        batch: &ArchiveBatch,
+        archived: &crate::model::NotificationRecord,
+        notification: &crate::model::NotificationRecord,
+        now_ms: i64,
+        retention_ms: i64,
+    ) -> LedgerResult<()> {
+        let eligible_status = matches!(
+            notification.status,
+            NotificationStatus::Completed
+                | NotificationStatus::Partial
+                | NotificationStatus::Failed
+                | NotificationStatus::DeadLetter
+        );
+        // Retention floor enforced independently of the batch cutoff:
+        // even a hand-built batch with a future cutoff cannot prune
+        // inside the metadata retention window.
+        let retention_cutoff = now_ms.saturating_sub(retention_ms);
+        let eligible_time = notification
+            .completed_at_ms
+            .is_some_and(|at| at <= batch.eligible_before_ms && at <= retention_cutoff);
+        let deliveries = load_deliveries(tx, &notification.id).await?;
+        let eligible_deliveries = deliveries.iter().all(|d| d.status.is_terminal());
+        if !(eligible_status && eligible_time && eligible_deliveries) {
+            return Err(LedgerError::invalid_transition(
+                "archive_ineligible",
+                "notification is no longer eligible for pruning",
+            ));
+        }
+        // Exact rebuild-and-compare: the current notification,
+        // deliveries, attempts, and audits must equal the exported
+        // records byte-for-value. Anything that happened after export
+        // — a replay that completed again, a later attempt, a new
+        // audit event, a payload prune — makes the archive stale and
+        // refuses the whole prune, even if the notification is
+        // terminal again.
+        let archived_deliveries: Vec<crate::model::DeliveryRecord> = batch
+            .deliveries
+            .iter()
+            .filter(|d| d.notification_id == archived.id)
+            .cloned()
+            .collect();
+        let archived_attempts: Vec<crate::model::AttemptRecord> = batch
+            .attempts
+            .iter()
+            .filter(|a| a.notification_id == archived.id)
+            .cloned()
+            .collect();
+        let archived_audits: Vec<crate::model::AuditRecord> = batch
+            .audits
+            .iter()
+            .filter(|a| a.notification_id.as_deref() == Some(archived.id.as_str()))
+            .cloned()
+            .collect();
+        let current_attempts = load_attempts_for_notification(tx, &notification.id).await?;
+        let audit_count_row = tx_first(
+            tx,
+            "SELECT COUNT(*) AS audit_count FROM vs_audit_events WHERE notification_id = ?",
+            QueryOptions::new().bind_text(notification.id.clone()),
+        )
+        .await?
+        .ok_or(LedgerError::Database { kind: None })?;
+        let audit_count = req_i64(&audit_count_row, "audit_count")?;
+        // Only load the audit slice when the count still matches:
+        // loading with an exact row limit would overflow-error when
+        // the log grew, masking the stale verdict as a DB error.
+        let current_audits =
+            if audit_count == i64::try_from(archived_audits.len()).unwrap_or(i64::MIN) {
+                load_audits_for_notification(tx, &notification.id, archived_audits.len()).await?
+            } else {
+                Vec::new()
+            };
+        let audits_match = audit_count == i64::try_from(archived_audits.len()).unwrap_or(i64::MAX)
+            && current_audits == archived_audits;
+        if *notification != *archived
+            || deliveries != archived_deliveries
+            || current_attempts != archived_attempts
+            || !audits_match
+        {
+            return Err(LedgerError::invalid_transition(
+                "archive_stale",
+                "archived records no longer match current records",
+            ));
+        }
+        Ok(())
+    }
+
     async fn prune_inner(
         &self,
         tx: &mut (dyn Transaction<'_> + '_),
@@ -599,24 +723,15 @@ impl crate::Ledger {
                     "archived notification is no longer present",
                 )
             })?;
-            let eligible_status = matches!(
-                notification.status,
-                NotificationStatus::Completed
-                    | NotificationStatus::Partial
-                    | NotificationStatus::Failed
-                    | NotificationStatus::DeadLetter
-            );
-            let eligible_time = notification
-                .completed_at_ms
-                .is_some_and(|at| at <= batch.eligible_before_ms);
-            let deliveries = load_deliveries(tx, &notification.id).await?;
-            let eligible_deliveries = deliveries.iter().all(|d| d.status.is_terminal());
-            if !(eligible_status && eligible_time && eligible_deliveries) {
-                return Err(LedgerError::invalid_transition(
-                    "archive_ineligible",
-                    "notification is no longer eligible for pruning",
-                ));
-            }
+            Self::verify_archived_notification_tx(
+                tx,
+                batch,
+                archived,
+                &notification,
+                now_ms,
+                self.config.retention.metadata_retention_ms,
+            )
+            .await?;
             report.attempts += usize::try_from(
                 tx_exec(
                     tx,

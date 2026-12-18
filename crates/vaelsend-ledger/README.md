@@ -50,16 +50,32 @@ Key invariants, enforced in code and covered by tests:
   stored); payloads are XChaCha20-Poly1305 ciphertexts bound by AAD to
   notification id + app id + key-id label. Decryption writes an audit
   event and fails closed if that write fails.
-- **Leases fence every send.** `begin_attempt` wins atomically (exactly
-  one concurrent claimant); results must quote the lease id within its
-  TTL. Expired leases recover to `unknown` — ambiguous outcomes are never
-  auto-retried, failed over, or replayed. An operator first reconciles
-  with `reconcile_unknown` (actor + reason, audited).
-- **Retries are bounded, jittered, and async-only.** Definitive
-  rejections (429 / 5xx except 501/505) retry with capped exponential
-  backoff + jitter, honoring provider retry-after, up to
-  `RetryPolicy::max_attempts` per cycle, then dead-letter. Accepted
-  deliveries are terminal — siblings are never re-sent.
+- **Leases fence ledger state, not the network.** `begin_attempt` wins
+  atomically (exactly one concurrent claimant); workers must call
+  `validate_lease` immediately before sending, and results must quote the
+  lease id within its TTL. Expired leases recover to `unknown` —
+  ambiguous outcomes are never auto-retried, failed over, or replayed.
+  Reconciliation (`reconcile_unknown`) requires explicit quiescence
+  evidence: the original worker positively prevented from sending (lease
+  expiry alone is not quiescence) plus an evidence reference — there is
+  no evidence-free path. Residual risk: a worker paused past expiry can
+  resume and send; the database cannot fence that request, and the
+  check-to-send window cannot be closed. Pre-send validation shrinks the
+  window; provider idempotency keys (delivery/attempt identity) absorb
+  duplicates downstream.
+- **Retries are bounded, jittered, and async-only.** HTTP 429 is a
+  definitive rejection and retries with capped exponential backoff +
+  jitter (honoring provider retry-after), up to
+  `RetryPolicy::max_attempts` per cycle, then dead-letters. **5xx is
+  ambiguous by default**: the destination may have processed the
+  notification before failing, so it becomes `unknown` (observed status
+  preserved) with no automatic retry, failover, or replay — operators
+  opt in per deployment via `allow_ambiguous_5xx_retry` only where the
+  provider guarantees 5xx means "not processed" or sends are otherwise
+  duplicate-safe. (A sync adapter maps the preserved 5xx status back to
+  its historical `rejected` wire result; the ledger state stays
+  `unknown`.) Accepted deliveries are terminal — siblings are never
+  re-sent.
 - **Failover is pre-approved and preflighted.** A `FailoverPlan`
   (fallback alias/kind/format + approving operator) is recorded at
   admission. It triggers only after a *definitive* rejection, or at
@@ -70,9 +86,16 @@ Key invariants, enforced in code and covered by tests:
   outcome. Lease-expiry recovery does not count toward circuits.
 - **Retention is verified.** Payloads prune by expiry/retention first.
   Metadata leaves only via `export_archive` (metadata-only batch with a
-  SHA-256 digest) + `prune_archived`, which re-verifies the digest and
-  re-checks eligibility inside the prune transaction — tampered or stale
-  archives delete nothing. `unknown` and non-terminal rows never prune.
+  SHA-256 digest) + `prune_archived`. The metadata retention floor is
+  enforced independently of any caller-supplied cutoff (export caps the
+  cutoff; prune re-checks `now - metadata_retention_ms`), protecting
+  the idempotency replay window. Inside the prune transaction the
+  current notification, deliveries, attempts, and audits are rebuilt
+  and compared exactly against the exported records — a stale archive
+  (e.g. a replay completed again after export, or a later audit event)
+  is refused even when the notification is terminal again. Tampered,
+  stale, or ineligible archives delete nothing. `unknown` and
+  non-terminal rows never prune.
 
 ## Error codes
 
@@ -125,6 +148,7 @@ let admitted = ledger.admit_sync(request).await?; // atomic; see error codes
 
 for delivery in &admitted.deliveries {
     let lease = ledger.begin_attempt(&delivery.id, "vaelsend-server-1", None).await?;
+    ledger.validate_lease(&lease.attempt_id, &lease.lease_id).await?; // immediately pre-send
     let result = send_one_to(&delivery.destination, &delivery.selected_format); // server-owned I/O
     let outcome = AttemptOutcome::from_destination_result(&result, None);
     ledger
@@ -184,7 +208,8 @@ for due in ledger.list_due_deliveries(50).await? {
 
 `LedgerConfig` (all validated at construction): `budgets`
 (global/per-app/per-destination `RateBudget { limit, window_ms }`, limit
-0 disables), `retry_policy`, `circuit_policy`, `retention`
+0 disables), `retry_policy`, `allow_ambiguous_5xx_retry` (default
+false — see 5xx above), `circuit_policy`, `retention`
 (`metadata_retention_ms`, `payload_retention_ms`), optional
 `fingerprint_key` (16–64 bytes, HMAC-SHA256 fingerprints; never stored or
 `Debug`-printed — rotating it invalidates comparison with stored
