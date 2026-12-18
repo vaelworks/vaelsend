@@ -202,6 +202,7 @@ fn validate_async_failover(
     actor: &Actor,
     audit: &AuditSinkHandle,
     runtime: &DurableRuntime,
+    dispatcher: &Dispatcher,
     notification: &Notification,
     configured: &HashSet<String>,
     failover: Option<BTreeMap<String, String>>,
@@ -228,8 +229,27 @@ fn validate_async_failover(
                     Some(from.clone()),
                 )
             };
-            if !notification.destinations.contains(from) || to == from || !configured.contains(to) {
+            if !notification.destinations.contains(from)
+                || to == from
+                || !configured.contains(to)
+                || notification.destinations.contains(to)
+            {
                 return Err(invalid());
+            }
+            // The fallback must be able to represent this notification:
+            // an incompatible explicit mapping is rejected here, before
+            // admission, never silently dropped later.
+            let mut clone = notification.clone();
+            clone.destinations = vec![to.clone()];
+            if dispatcher.preflight(&clone).is_err() {
+                let message = error_response(
+                    422,
+                    "validation_failed",
+                    "failover destination cannot represent any supplied format",
+                    Some("failover".to_owned()),
+                    Some(from.clone()),
+                );
+                return Err(message);
             }
             if !actor.allows_destination(to) {
                 audit.emit(&AuditEvent::DestinationNotAllowed {
@@ -348,6 +368,7 @@ pub async fn create_async(
         &actor,
         &audit,
         &runtime,
+        &dispatcher,
         &notification,
         &configured,
         wrapper.failover.filter(|map| !map.is_empty()),

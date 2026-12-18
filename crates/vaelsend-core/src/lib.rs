@@ -20,7 +20,7 @@ pub use config::{
     MIN_TIMEOUT_MS, is_loopback_ip, validate_destinations,
 };
 pub use dispatch::{
-    DeliveryStatus, DestinationResult, DispatchError, DispatchPlan, Dispatcher,
+    DeliveryStatus, DestinationResult, DispatchError, DispatchOutcome, DispatchPlan, Dispatcher,
     IncompatibleDestination, select_format,
 };
 pub use driver::{

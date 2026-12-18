@@ -549,6 +549,7 @@ async fn async_retry_backoff_dead_letter_and_audited_replay() {
         AttemptOutcome::Rejected {
             http_status: 500,
             retry_after_ms: None,
+            suppress_failover: false,
         },
     )
     .await;
@@ -565,6 +566,7 @@ async fn async_retry_backoff_dead_letter_and_audited_replay() {
         AttemptOutcome::Rejected {
             http_status: 429,
             retry_after_ms: Some(5_000),
+            suppress_failover: false,
         },
     )
     .await;
@@ -579,6 +581,7 @@ async fn async_retry_backoff_dead_letter_and_audited_replay() {
         AttemptOutcome::Rejected {
             http_status: 503,
             retry_after_ms: None,
+            suppress_failover: false,
         },
     )
     .await;
@@ -751,6 +754,7 @@ async fn circuit_breaker_opens_then_half_open_probe_closes() {
             AttemptOutcome::Rejected {
                 http_status: 500,
                 retry_after_ms: None,
+                suppress_failover: false,
             },
         )
         .await;
@@ -825,6 +829,7 @@ async fn failover_only_after_definitive_rejection_or_open_circuit() {
         AttemptOutcome::Rejected {
             http_status: 503,
             retry_after_ms: None,
+            suppress_failover: false,
         },
     )
     .await;
@@ -907,6 +912,7 @@ async fn failover_substitution_when_circuit_open_at_admission() {
         AttemptOutcome::Rejected {
             http_status: 500,
             retry_after_ms: None,
+            suppress_failover: false,
         },
     )
     .await;
@@ -1381,7 +1387,8 @@ fn core_result_conversion_maps_ambiguity_safely() {
         AttemptOutcome::from_destination_result(&base, None),
         AttemptOutcome::Rejected {
             http_status: 503,
-            retry_after_ms: None
+            retry_after_ms: None,
+            suppress_failover: false
         }
     );
     // Rejected without an HTTP status is ambiguous, never a safe retry.
@@ -1407,6 +1414,57 @@ fn core_result_conversion_maps_ambiguity_safely() {
             error_code: UnknownErrorCode::Timeout
         }
     );
+}
+
+async fn finish_ambiguous_reconcile_and_429_retry(ledger: &Ledger, delivery_id: &str, _t0: i64) {
+    // Sync observed status is preserved on the record for wire mapping
+    // (a sync adapter maps Unknown + 5xx back to a rejected result).
+    let sync_outcome = admit_one(ledger, "app", "amb-sync", b"amb-sync", "dest-a").await;
+    let sync_rec = lease_and_record(
+        ledger,
+        &sync_outcome.deliveries[0].id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 500,
+            retry_after_ms: None,
+            suppress_failover: false,
+        },
+    )
+    .await;
+    assert_eq!(sync_rec.delivery.status, DeliveryStatus::Unknown);
+    assert_eq!(sync_rec.delivery.last_http_status, Some(500));
+    assert_eq!(sync_rec.notification_status, NotificationStatus::Unknown);
+
+    // Reconciled with quiescence evidence, 429 remains a definitive
+    // retryable rejection.
+    ledger
+        .reconcile_unknown(
+            delivery_id,
+            UnknownResolution::ConfirmedNotDelivered,
+            "op:alice",
+            "provider log confirms no processing",
+            &quiesced_evidence(),
+        )
+        .await
+        .unwrap();
+    let rec429 = lease_and_record(
+        ledger,
+        delivery_id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 429,
+            retry_after_ms: Some(5_000),
+            suppress_failover: false,
+        },
+    )
+    .await;
+    // 429 is a definitive rejection, so the pre-approved failover (not a
+    // same-destination retry) takes it — unlike the ambiguous 503 above.
+    assert_eq!(rec429.delivery.status, DeliveryStatus::FailedOver);
+    let failover_id = rec429.failover_delivery_id.expect("429 failover created");
+    let backup = ledger.get_delivery(&failover_id).await.unwrap();
+    assert_eq!(backup.destination, "backup");
+    assert_eq!(backup.status, DeliveryStatus::Pending);
 }
 
 #[tokio::test]
@@ -1446,6 +1504,7 @@ async fn default_ambiguous_5xx_never_retries_fails_over_or_replays() {
         AttemptOutcome::Rejected {
             http_status: 503,
             retry_after_ms: None,
+            suppress_failover: false,
         },
     )
     .await;
@@ -1476,52 +1535,7 @@ async fn default_ambiguous_5xx_never_retries_fails_over_or_replays() {
         .unwrap_err();
     assert_eq!(replay_err.code(), "ambiguous_outcome");
 
-    // Sync observed status is preserved on the record for wire mapping
-    // (a sync adapter maps Unknown + 5xx back to a rejected result).
-    let sync_outcome = admit_one(&ledger, "app", "amb-sync", b"amb-sync", "dest-a").await;
-    let sync_rec = lease_and_record(
-        &ledger,
-        &sync_outcome.deliveries[0].id,
-        "worker-1",
-        AttemptOutcome::Rejected {
-            http_status: 500,
-            retry_after_ms: None,
-        },
-    )
-    .await;
-    assert_eq!(sync_rec.delivery.status, DeliveryStatus::Unknown);
-    assert_eq!(sync_rec.delivery.last_http_status, Some(500));
-    assert_eq!(sync_rec.notification_status, NotificationStatus::Unknown);
-
-    // Reconciled with quiescence evidence, 429 remains a definitive
-    // retryable rejection.
-    ledger
-        .reconcile_unknown(
-            &delivery_id,
-            UnknownResolution::ConfirmedNotDelivered,
-            "op:alice",
-            "provider log confirms no processing",
-            &quiesced_evidence(),
-        )
-        .await
-        .unwrap();
-    let rec429 = lease_and_record(
-        &ledger,
-        &delivery_id,
-        "worker-1",
-        AttemptOutcome::Rejected {
-            http_status: 429,
-            retry_after_ms: Some(5_000),
-        },
-    )
-    .await;
-    // 429 is a definitive rejection, so the pre-approved failover (not a
-    // same-destination retry) takes it — unlike the ambiguous 503 above.
-    assert_eq!(rec429.delivery.status, DeliveryStatus::FailedOver);
-    let failover_id = rec429.failover_delivery_id.expect("429 failover created");
-    let backup = ledger.get_delivery(&failover_id).await.unwrap();
-    assert_eq!(backup.destination, "backup");
-    assert_eq!(backup.status, DeliveryStatus::Pending);
+    finish_ambiguous_reconcile_and_429_retry(&ledger, &delivery_id, t0).await;
 }
 
 #[tokio::test]
@@ -1676,6 +1690,7 @@ async fn archive_refused_after_replay_completes_again() {
         AttemptOutcome::Rejected {
             http_status: 429,
             retry_after_ms: None,
+            suppress_failover: false,
         },
     )
     .await;
@@ -1822,6 +1837,7 @@ async fn all_5xx_including_501_505_are_ambiguous_by_default() {
         let outcome = AttemptOutcome::Rejected {
             http_status: status,
             retry_after_ms: None,
+            suppress_failover: false,
         };
         assert!(outcome.is_ambiguous_5xx(), "{status} must be ambiguous");
         assert!(!outcome.rejection_is_retryable(), "{status}");
@@ -1839,6 +1855,7 @@ async fn all_5xx_including_501_505_are_ambiguous_by_default() {
             AttemptOutcome::Rejected {
                 http_status: status,
                 retry_after_ms: None,
+                suppress_failover: false,
             },
         )
         .await;
@@ -1856,4 +1873,130 @@ async fn all_5xx_including_501_505_are_ambiguous_by_default() {
             .unwrap_err();
         assert_eq!(replay_err.code(), "ambiguous_outcome", "{status}");
     }
+}
+
+#[tokio::test]
+async fn overlong_retry_after_dead_letters_instead_of_early_retry() {
+    let clock = TestClock::new(1_700_000_000_000);
+    let mut config = clock.config();
+    config.budgets = RateBudgets {
+        global: RateBudget::disabled(),
+        per_app: RateBudget::disabled(),
+        per_destination: RateBudget::disabled(),
+    };
+    config.circuit_policy = CircuitPolicy::new(0, 30_000);
+    let ledger = clock.open_memory(config).await;
+
+    let outcome = ledger
+        .admit_async(
+            AsyncAdmission::new(
+                request(
+                    "app",
+                    "hold-1",
+                    b"hold-canonical",
+                    vec![planned("dest-a", "webhook", "webhook")],
+                ),
+                b"hold-body".to_vec(),
+                "k1",
+            )
+            .unwrap(),
+            &key32(8),
+        )
+        .await
+        .unwrap();
+    let overlong = vaelsend_ledger::MAX_RETRY_AFTER_HOLD_MS + 1_000;
+    let rec = lease_and_record(
+        &ledger,
+        &outcome.deliveries[0].id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 429,
+            retry_after_ms: Some(overlong),
+            suppress_failover: false,
+        },
+    )
+    .await;
+    assert_eq!(rec.delivery.status, DeliveryStatus::DeadLetter);
+    assert_eq!(
+        rec.delivery.last_error_code.as_deref(),
+        Some("retry_after_too_long")
+    );
+    assert_eq!(
+        ledger.list_due_deliveries(10).await.unwrap(),
+        [] as [vaelsend_ledger::DueDelivery; 0]
+    );
+    clock.advance(3_600_000);
+    assert_eq!(
+        ledger.list_due_deliveries(10).await.unwrap(),
+        [] as [vaelsend_ledger::DueDelivery; 0]
+    );
+}
+
+#[tokio::test]
+async fn suppressed_failover_rejection_never_fails_over() {
+    let clock = TestClock::new(1_700_000_000_000);
+    let ledger = clock.open_memory(clock.config()).await;
+    let planned = planned("primary", "webhook", "webhook")
+        .with_failover(FailoverPlan::new("backup", "slack", "message", "op:bob").unwrap());
+
+    // Synthetic permission/config rejection (422, suppressed): terminal
+    // rejected, no failover row created.
+    let outcome = ledger
+        .admit_async(
+            AsyncAdmission::new(
+                request("app", "sup-1", b"sup-canonical", vec![planned.clone()]),
+                b"sup-body".to_vec(),
+                "k1",
+            )
+            .unwrap(),
+            &key32(8),
+        )
+        .await
+        .unwrap();
+    let rec = lease_and_record(
+        &ledger,
+        &outcome.deliveries[0].id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 422,
+            retry_after_ms: None,
+            suppress_failover: true,
+        },
+    )
+    .await;
+    assert_eq!(rec.delivery.status, DeliveryStatus::Rejected);
+    assert!(rec.failover_delivery_id.is_none());
+    let stored = ledger
+        .get_by_idempotency("app", "sup-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.deliveries.len(), 1);
+
+    // The same 422 without suppression is a provider rejection and does
+    // fail over (contrast case proving the flag is the gate).
+    let outcome2 = ledger
+        .admit_async(
+            AsyncAdmission::new(
+                request("app", "sup-2", b"sup-canonical-2", vec![planned]),
+                b"sup-body-2".to_vec(),
+                "k1",
+            )
+            .unwrap(),
+            &key32(8),
+        )
+        .await
+        .unwrap();
+    let rec2 = lease_and_record(
+        &ledger,
+        &outcome2.deliveries[0].id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 422,
+            retry_after_ms: None,
+            suppress_failover: false,
+        },
+    )
+    .await;
+    assert!(rec2.failover_delivery_id.is_some());
 }

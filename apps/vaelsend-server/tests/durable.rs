@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,6 +31,7 @@ const PAYLOAD_KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778
 struct Captured {
     path: String,
     body: String,
+    at: Instant,
 }
 
 struct MapResolver {
@@ -206,6 +207,7 @@ async fn handle_fixture_connection(
     captured.lock().unwrap().push(Captured {
         path: path.clone(),
         body: body.clone(),
+        at: Instant::now(),
     });
     let status = if path.contains("/fail") {
         "500 Internal Server Error"
@@ -216,8 +218,23 @@ async fn handle_fixture_connection(
     } else {
         "200 OK"
     };
-    let response =
-        format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}");
+    let retry_header = if path.contains("/limited-seconds") {
+        "Retry-After: 2\r\n".to_owned()
+    } else if path.contains("/limited-date") {
+        format!(
+            "Retry-After: {}\r\n",
+            format_imf_fixdate(now_ms() / 1_000 + 3)
+        )
+    } else if path.contains("/limited-long") {
+        "Retry-After: 999999999\r\n".to_owned()
+    } else if path.contains("/limited-bad") {
+        "Retry-After: garbage\r\n".to_owned()
+    } else {
+        String::new()
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\n{retry_header}content-length: 2\r\nconnection: close\r\n\r\n{{}}"
+    );
     socket.write_all(response.as_bytes()).await?;
     Ok(())
 }
@@ -235,6 +252,44 @@ fn hits(captured: &Arc<Mutex<Vec<Captured>>>, path_suffix: &str) -> usize {
         .iter()
         .filter(|entry| entry.path.ends_with(path_suffix))
         .count()
+}
+
+fn hit_times(captured: &Arc<Mutex<Vec<Captured>>>, suffix: &str) -> Vec<Instant> {
+    captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.path.ends_with(suffix))
+        .map(|entry| entry.at)
+        .collect()
+}
+
+/// Formats an IMF-fixdate (`Wed, 01 Jan 2025 00:00:00 GMT`) for the
+/// fixture's HTTP-date Retry-After header.
+fn format_imf_fixdate(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs = epoch_secs.rem_euclid(86_400);
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+        [usize::try_from(days.rem_euclid(7)).unwrap_or(0)];
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year_base = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year_base + 1 } else { year_base };
+    let month_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][usize::try_from(month - 1).unwrap_or(0)];
+    format!(
+        "{weekday}, {day:02} {month_name} {year:04} {:02}:{:02}:{:02} GMT",
+        secs / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60
+    )
 }
 
 struct StartedServer {
@@ -863,4 +918,269 @@ async fn durable_routes_fail_closed_when_storage_disabled() {
     assert_eq!(denied["error"]["code"], "durable_disabled");
     assert_eq!(hits(&captured, "/ok"), 0);
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn async_retry_after_delta_and_date_are_honoured() {
+    let (port, captured) = start_fixture().await;
+    let path = temp_storage_path("retry-after");
+    let storage = ASYNC_STORAGE.replace("max_attempts = 3", "max_attempts = 2");
+    let config = make_config(
+        port,
+        &[
+            ("dest-seconds", "/limited-seconds"),
+            ("dest-date", "/limited-date"),
+        ],
+        &path,
+        &storage,
+    );
+    let server = start_durable(config).await;
+
+    // Delta-seconds: no retry before the indicated 2s, despite the
+    // 100ms configured backoff.
+    let wrapper = json!({
+        "notification": {"destinations": ["dest-seconds"], "webhook": {"payload": {"n": 1}}},
+        "idempotency_key": "ra-delta",
+    });
+    let (status, _, accepted) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(OPERATOR_TOKEN),
+        &wrapper,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let delta_id = accepted["notification_id"].as_str().unwrap().to_owned();
+    wait_for_hits(&captured, "/limited-seconds", 1).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        hits(&captured, "/limited-seconds"),
+        1,
+        "retry fired too early"
+    );
+    wait_for_hits(&captured, "/limited-seconds", 2).await;
+    let times = hit_times(&captured, "/limited-seconds");
+    assert!(
+        times[1].duration_since(times[0]) >= Duration::from_millis(1_900),
+        "delta-seconds retry fired early: {:?}",
+        times[1].duration_since(times[0])
+    );
+    let body = wait_for_status(&server.base, OPERATOR_TOKEN, &delta_id, "dead_letter").await;
+    assert_eq!(body["attempts"].as_array().unwrap().len(), 2);
+
+    // HTTP-date: same honouring through the date form (~3s ahead,
+    // second-truncated, so >= ~2s of actual delay).
+    let wrapper = json!({
+        "notification": {"destinations": ["dest-date"], "webhook": {"payload": {"n": 2}}},
+        "idempotency_key": "ra-date",
+    });
+    let (status, _, accepted) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(OPERATOR_TOKEN),
+        &wrapper,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let date_id = accepted["notification_id"].as_str().unwrap().to_owned();
+    wait_for_hits(&captured, "/limited-date", 1).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        hits(&captured, "/limited-date"),
+        1,
+        "date retry fired too early"
+    );
+    wait_for_hits(&captured, "/limited-date", 2).await;
+    let times = hit_times(&captured, "/limited-date");
+    assert!(
+        times[1].duration_since(times[0]) >= Duration::from_millis(1_800),
+        "HTTP-date retry fired early: {:?}",
+        times[1].duration_since(times[0])
+    );
+    wait_for_status(&server.base, OPERATOR_TOKEN, &date_id, "dead_letter").await;
+
+    server.worker.abort();
+    server.server.abort();
+}
+
+#[tokio::test]
+async fn async_retry_after_overlong_dead_letters_and_bad_header_ignored() {
+    let (port, captured) = start_fixture().await;
+    let path = temp_storage_path("retry-after-long");
+    let config = make_config(
+        port,
+        &[("dest-long", "/limited-long"), ("dest-bad", "/limited-bad")],
+        &path,
+        ASYNC_STORAGE,
+    );
+    let server = start_durable(config).await;
+
+    // Overlong indicated delay (999999999s): dead-letter after one
+    // attempt instead of clamping to an early retry.
+    let wrapper = json!({
+        "notification": {"destinations": ["dest-long"], "webhook": {"payload": {"n": 1}}},
+        "idempotency_key": "ra-long",
+    });
+    let (status, _, accepted) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(OPERATOR_TOKEN),
+        &wrapper,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let long_id = accepted["notification_id"].as_str().unwrap().to_owned();
+    let body = wait_for_status(&server.base, OPERATOR_TOKEN, &long_id, "dead_letter").await;
+    assert_eq!(
+        body["deliveries"][0]["last_error_code"],
+        "retry_after_too_long"
+    );
+    assert_eq!(body["attempts"].as_array().unwrap().len(), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(hits(&captured, "/limited-long"), 1);
+
+    // Malformed header is ignored: ordinary bounded backoff applies.
+    let wrapper = json!({
+        "notification": {"destinations": ["dest-bad"], "webhook": {"payload": {"n": 2}}},
+        "idempotency_key": "ra-bad",
+    });
+    let (status, _, accepted) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(OPERATOR_TOKEN),
+        &wrapper,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    wait_for_hits(&captured, "/limited-bad", 2).await;
+    let times = hit_times(&captured, "/limited-bad");
+    assert!(
+        times[1].duration_since(times[0]) < Duration::from_millis(1_500),
+        "malformed Retry-After must not delay beyond normal backoff: {:?}",
+        times[1].duration_since(times[0])
+    );
+
+    server.worker.abort();
+    server.server.abort();
+}
+
+#[tokio::test]
+async fn sync_429_never_retries_and_result_json_is_unchanged() {
+    let (port, captured) = start_fixture().await;
+    let path = temp_storage_path("sync-429");
+    let config = make_config(
+        port,
+        &[("dest-seconds", "/limited-seconds")],
+        &path,
+        "worker_poll_ms = 50\n",
+    );
+    let server = start_durable(config).await;
+
+    let (status, _, value) = post_json(
+        &server.base,
+        "/v1/notifications",
+        Some(OPERATOR_TOKEN),
+        &webhook_body("dest-seconds", "sync-429"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["results"][0]["status"], "rejected");
+    assert_eq!(value["results"][0]["http_status"], 429);
+    assert!(
+        value["results"][0].get("retry_after_ms").is_none(),
+        "retry hint must not alter public result JSON: {value}"
+    );
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    assert_eq!(
+        hits(&captured, "/limited-seconds"),
+        1,
+        "sync must never auto-retry"
+    );
+
+    server.worker.abort();
+    server.server.abort();
+}
+
+#[tokio::test]
+async fn async_explicit_failover_collision_and_incompatible_rejected_before_admission() {
+    let (port, captured) = start_fixture().await;
+    let path = temp_storage_path("failover-reject");
+    let storage = ASYNC_STORAGE.replace(
+        "retry_enabled = true\n",
+        "retry_enabled = true\nfailover_enabled = true\n",
+    );
+    let config = make_config(
+        port,
+        &[("dest-gone", "/gone"), ("dest-ok", "/ok")],
+        &path,
+        &storage,
+    );
+    let server = start_durable(config).await;
+
+    // Collision: fallback is itself a requested destination.
+    let wrapper = json!({
+        "notification": {
+            "destinations": ["dest-gone", "dest-ok"],
+            "webhook": {"payload": {"n": 1}},
+        },
+        "idempotency_key": "fo-collide",
+        "failover": {"dest-gone": "dest-ok"},
+    });
+    let (status, _, denied) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(ADMIN_TOKEN),
+        &wrapper,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 422, "{denied}");
+    assert_eq!(denied["error"]["code"], "validation_failed");
+    assert_eq!(denied["error"]["field"], "failover");
+
+    // Incompatible: webhook-only fallback cannot represent a
+    // markdown-only notification.
+    let wrapper = json!({
+        "notification": {
+            "destinations": ["dest-gone"],
+            "markdown": "# heading",
+        },
+        "idempotency_key": "fo-incompat",
+        "failover": {"dest-gone": "dest-ok"},
+    });
+    let (status, _, denied) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(ADMIN_TOKEN),
+        &wrapper,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 422, "{denied}");
+    assert_eq!(denied["error"]["code"], "validation_failed");
+    assert_eq!(denied["error"]["field"], "failover");
+
+    // Rejected before admission: nothing stored, nothing sent.
+    for key in ["fo-collide", "fo-incompat"] {
+        assert!(
+            server
+                .runtime
+                .ledger()
+                .get_by_idempotency("admin-app", key)
+                .await
+                .unwrap()
+                .is_none(),
+            "{key} must not be admitted"
+        );
+    }
+    assert_eq!(hits(&captured, "/gone"), 0);
+    assert_eq!(hits(&captured, "/ok"), 0);
+
+    server.worker.abort();
+    server.server.abort();
 }

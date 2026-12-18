@@ -65,8 +65,12 @@ Key invariants, enforced in code and covered by tests:
   duplicates downstream.
 - **Retries are bounded, jittered, and async-only.** HTTP 429 is a
   definitive rejection and retries with capped exponential backoff +
-  jitter (honoring provider retry-after), up to
-  `RetryPolicy::max_attempts` per cycle, then dead-letters. **5xx is
+  jitter, honoring provider `Retry-After` (delta-seconds/HTTP-date
+  captured by core as side-channel metadata, never in result JSON;
+  the next attempt is never scheduled before the indicated delay, and
+  holds beyond `MAX_RETRY_AFTER_HOLD_MS` (7 days) dead-letter instead
+  of being clamped down), up to `RetryPolicy::max_attempts` per cycle,
+  then dead-letters. **5xx is
   ambiguous by default**: the destination may have processed the
   notification before failing, so it becomes `unknown` (observed status
   preserved) with no automatic retry, failover, or replay — operators

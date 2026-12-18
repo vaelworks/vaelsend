@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
@@ -71,6 +71,164 @@ pub struct DestinationResult {
     /// `transport`); never contains URLs, headers, or response bodies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<&'static str>,
+}
+
+/// One delivery result plus side-channel response metadata that is
+/// deliberately **not** part of the wire/result JSON: the provider's
+/// `Retry-After` hint in milliseconds, when the destination sent a
+/// parseable one. Returned only by [`Dispatcher::send_batch_detailed`];
+/// [`Dispatcher::send_batch`] projects these to plain
+/// [`DestinationResult`]s, so existing callers and JSON are unchanged.
+/// The value is captured from response headers only — response bodies
+/// are never read — and is saturated (never wrapped) on overflow;
+/// downstream policy decides how long a delay is acceptable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchOutcome {
+    /// The per-destination result (identical to what `send_batch`
+    /// returns for this destination).
+    pub result: DestinationResult,
+    /// Provider `Retry-After` delay in milliseconds, when a valid
+    /// delta-seconds or HTTP-date value was received.
+    pub retry_after_ms: Option<i64>,
+}
+
+/// Current Unix epoch seconds (0 before the epoch).
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Parses a `Retry-After` header value into a delay in milliseconds
+/// relative to `now_epoch_secs`. Accepts delta-seconds (digits only)
+/// and IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) only; anything
+/// else (including obsolete RFC 850/asctime formats, negative or
+/// fractional deltas) is ignored (`None`). Dates in the past yield
+/// `Some(0)`. Overlong deltas saturate to `i64::MAX` rather than
+/// wrapping, so callers can bound them safely downstream. The header
+/// value is never echoed anywhere.
+#[must_use]
+pub fn parse_retry_after_ms(value: &str, now_epoch_secs: i64) -> Option<i64> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // Delta-seconds. Digit strings that overflow u64 saturate.
+        let seconds: i64 = value
+            .parse::<u64>()
+            .map_or(i64::MAX, |secs| i64::try_from(secs).unwrap_or(i64::MAX));
+        return Some(seconds.saturating_mul(1_000));
+    }
+    let target = parse_imf_fixdate_epoch_secs(value)?;
+    Some(
+        target
+            .saturating_sub(now_epoch_secs)
+            .max(0)
+            .saturating_mul(1_000),
+    )
+}
+
+/// Builds the static request headers for a destination, or `None` if
+/// any configured header name/value fails to parse.
+fn build_request_headers(destination: &DestinationConfig) -> Option<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for (header_name, value) in destination.headers() {
+        let parsed_name = HeaderName::from_bytes(header_name.as_bytes()).ok()?;
+        let parsed_value = HeaderValue::from_str(value).ok()?;
+        headers.insert(parsed_name, parsed_value);
+    }
+    Some(headers)
+}
+
+/// Captures a parsed `Retry-After` hint from response headers only.
+/// The response body is never read, so nothing downstream (URLs,
+/// bodies, header values) can leak through this path.
+fn capture_retry_after_ms(response: &reqwest::Response) -> Option<i64> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_retry_after_ms(value, now_epoch_secs()))
+}
+
+/// Parses an IMF-fixdate (`Wed, 01 Jan 2025 00:00:00 GMT`) to epoch
+/// seconds. The weekday name is token-validated but not cross-checked
+/// against the date (matching common parser behaviour).
+fn parse_imf_fixdate_epoch_secs(value: &str) -> Option<i64> {
+    let mut parts = value.split_whitespace();
+    let weekday = parts.next()?;
+    if !(weekday.ends_with(',') && weekday.len() == 4) {
+        return None;
+    }
+    match &weekday[..3] {
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun" => {}
+        _ => return None,
+    }
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    if parts.next() != Some("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some()
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+    {
+        return None;
+    }
+    if !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][usize::try_from(month - 1).ok()?];
+    if day > days_in_month {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days.saturating_mul(86_400) + hour * 3_600 + minute * 60 + second)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date
+/// (Howard Hinnant's days-from-civil algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// A destination that cannot represent any supplied format. The caller
@@ -337,11 +495,32 @@ impl Dispatcher {
         notification: &Notification,
         plan: &DispatchPlan,
     ) -> Vec<DestinationResult> {
+        self.send_batch_detailed(notification, plan)
+            .await
+            .into_iter()
+            .map(|outcome| outcome.result)
+            .collect()
+    }
+
+    /// Like [`Self::send_batch`], but also surfaces each destination's
+    /// parsed `Retry-After` hint (milliseconds) captured from response
+    /// headers. Results and ordering are identical; the hint is
+    /// side-channel metadata for retry schedulers and never appears in
+    /// `DestinationResult` JSON. No automatic retry is performed.
+    #[must_use]
+    pub async fn send_batch_detailed(
+        &self,
+        notification: &Notification,
+        plan: &DispatchPlan,
+    ) -> Vec<DispatchOutcome> {
         if !self.plan_authorizes(notification, plan) {
             return notification
                 .destinations
                 .iter()
-                .map(|name| self.incompatible_result(name))
+                .map(|name| DispatchOutcome {
+                    result: self.incompatible_result(name),
+                    retry_after_ms: None,
+                })
                 .collect();
         }
         let mut handles = Vec::with_capacity(notification.destinations.len());
@@ -359,17 +538,20 @@ impl Dispatcher {
         let mut results = Vec::with_capacity(handles.len());
         for (handle, name) in handles.into_iter().zip(notification.destinations.iter()) {
             results.push(handle.await.unwrap_or_else(|_| {
-                DestinationResult {
-                    destination: name.clone(),
-                    kind: self
-                        .inner
-                        .destinations
-                        .get(name)
-                        .map_or_else(String::new, |d| d.kind().as_str().to_owned()),
-                    status: DeliveryStatus::Unknown,
-                    selected_format: "none".to_owned(),
-                    http_status: None,
-                    error_code: Some("transport"),
+                DispatchOutcome {
+                    retry_after_ms: None,
+                    result: DestinationResult {
+                        destination: name.clone(),
+                        kind: self
+                            .inner
+                            .destinations
+                            .get(name)
+                            .map_or_else(String::new, |d| d.kind().as_str().to_owned()),
+                        status: DeliveryStatus::Unknown,
+                        selected_format: "none".to_owned(),
+                        http_status: None,
+                        error_code: Some("transport"),
+                    },
                 }
             }));
         }
@@ -381,17 +563,20 @@ impl Dispatcher {
         notification: &Notification,
         name: &str,
         format: NotificationFormat,
-    ) -> DestinationResult {
+    ) -> DispatchOutcome {
         let destination = match self.inner.destinations.get(name) {
             Some(destination) => destination.clone(),
             None => {
-                return DestinationResult {
-                    destination: name.to_owned(),
-                    kind: String::new(),
-                    status: DeliveryStatus::Unknown,
-                    selected_format: "none".to_owned(),
-                    http_status: None,
-                    error_code: Some("no_driver"),
+                return DispatchOutcome {
+                    retry_after_ms: None,
+                    result: DestinationResult {
+                        destination: name.to_owned(),
+                        kind: String::new(),
+                        status: DeliveryStatus::Unknown,
+                        selected_format: "none".to_owned(),
+                        http_status: None,
+                        error_code: Some("no_driver"),
+                    },
                 };
             }
         };
@@ -399,13 +584,16 @@ impl Dispatcher {
         let driver = match self.inner.drivers.get(&kind) {
             Some(driver) => driver.clone(),
             None => {
-                return DestinationResult {
-                    destination: name.to_owned(),
-                    kind: kind.as_str().to_owned(),
-                    status: DeliveryStatus::Unknown,
-                    selected_format: "none".to_owned(),
-                    http_status: None,
-                    error_code: Some("no_driver"),
+                return DispatchOutcome {
+                    retry_after_ms: None,
+                    result: DestinationResult {
+                        destination: name.to_owned(),
+                        kind: kind.as_str().to_owned(),
+                        status: DeliveryStatus::Unknown,
+                        selected_format: "none".to_owned(),
+                        http_status: None,
+                        error_code: Some("no_driver"),
+                    },
                 };
             }
         };
@@ -419,22 +607,21 @@ impl Dispatcher {
         };
 
         let Ok(permit) = self.inner.semaphore.clone().acquire_owned().await else {
-            return result;
+            return DispatchOutcome {
+                result,
+                retry_after_ms: None,
+            };
         };
         let payload = driver.payload(notification, format);
 
-        let mut headers = HeaderMap::new();
-        for (header_name, value) in destination.headers() {
-            let parsed_name = HeaderName::from_bytes(header_name.as_bytes());
-            let parsed_value = HeaderValue::from_str(value);
-            match (parsed_name, parsed_value) {
-                (Ok(parsed_name), Ok(parsed_value)) => {
-                    headers.insert(parsed_name, parsed_value);
-                }
-                _ => return result,
-            }
-        }
+        let Some(headers) = build_request_headers(&destination) else {
+            return DispatchOutcome {
+                result,
+                retry_after_ms: None,
+            };
+        };
 
+        let mut captured_retry_after_ms: Option<i64> = None;
         match self
             .inner
             .client
@@ -445,6 +632,7 @@ impl Dispatcher {
             .await
         {
             Ok(response) => {
+                captured_retry_after_ms = capture_retry_after_ms(&response);
                 let status = response.status().as_u16();
                 result.http_status = Some(status);
                 result.error_code = None;
@@ -462,7 +650,10 @@ impl Dispatcher {
             }
         }
         drop(permit);
-        result
+        DispatchOutcome {
+            result,
+            retry_after_ms: captured_retry_after_ms,
+        }
     }
 }
 
@@ -493,6 +684,70 @@ mod tests {
         assert_eq!(v["status"], "accepted");
         assert_eq!(v["selected_format"], "text");
         assert!(v.get("error_code").is_none());
+    }
+
+    #[test]
+    fn retry_after_parses_delta_seconds_safely() {
+        let now = 1_735_689_600; // 2025-01-01T00:00:00Z
+        assert_eq!(parse_retry_after_ms("120", now), Some(120_000));
+        assert_eq!(parse_retry_after_ms(" 45 ", now), Some(45_000));
+        assert_eq!(parse_retry_after_ms("0", now), Some(0));
+        assert_eq!(parse_retry_after_ms("-5", now), None);
+        assert_eq!(parse_retry_after_ms("1.5", now), None);
+        assert_eq!(parse_retry_after_ms("", now), None);
+        assert_eq!(parse_retry_after_ms("soon", now), None);
+        // Overflow saturates instead of wrapping to a small/negative delay.
+        assert_eq!(
+            parse_retry_after_ms("99999999999999999999999", now),
+            Some(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn retry_after_parses_http_dates() {
+        let now = 1_735_689_600; // 2025-01-01T00:00:00Z
+        assert_eq!(
+            parse_retry_after_ms("Wed, 01 Jan 2025 00:01:00 GMT", now),
+            Some(60_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms("Wed, 01 Jan 2025 00:00:30 GMT", now),
+            Some(30_000)
+        );
+        // Past dates clamp to zero, never negative.
+        assert_eq!(
+            parse_retry_after_ms("Tue, 31 Dec 2024 23:59:00 GMT", now),
+            Some(0)
+        );
+        // Obsolete formats and malformed values are ignored.
+        assert_eq!(
+            parse_retry_after_ms("Wednesday, 01-Jan-25 00:00:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms("Wed, 01 Foo 2025 00:00:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms("Wed, 32 Jan 2025 00:00:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms("Wed, 30 Feb 2025 00:00:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms("Wed, 01 Jan 2025 25:00:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms("Wed, 01 Jan 2025 00:00:00 UTC", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms("Xyz, 01 Jan 2025 00:00:00 GMT", now),
+            None
+        );
     }
 
     #[test]

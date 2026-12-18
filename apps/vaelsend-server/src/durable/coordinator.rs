@@ -115,17 +115,62 @@ impl DurableRuntime {
             })?;
             let mut delivery =
                 PlannedDelivery::new(destination.clone(), kind.as_str(), format.as_str())?;
-            if self.storage.failover_enabled {
-                let (target, approved_by) =
-                    match failover_overrides.and_then(|overrides| overrides.get(destination)) {
-                        Some(to) => (Some(to.clone()), actor.application_id().to_owned()),
-                        None => (
-                            self.storage
-                                .failover_target(destination)
-                                .map(ToOwned::to_owned),
-                            "operator-config".to_owned(),
-                        ),
-                    };
+            // Explicit per-request failover mappings are rejected when
+            // unusable (collision, unauthorized target, unconfigured, or
+            // incompatible format) — never silently dropped. The static
+            // operator map, by contrast, applies opportunistically per
+            // actor/batch and is skipped when unusable for this request.
+            let explicit_target = failover_overrides
+                .and_then(|overrides| overrides.get(destination))
+                .cloned();
+            if let Some(to) = explicit_target {
+                if !self.storage.failover_enabled {
+                    return Err(validation("invalid_failover", "failover is not enabled"));
+                }
+                if to == *destination || notification.destinations.contains(&to) {
+                    return Err(validation(
+                        "invalid_failover",
+                        "failover destination collides with a requested destination",
+                    ));
+                }
+                if !actor.allows_destination(&to) {
+                    return Err(validation(
+                        "destination_not_allowed",
+                        "actor may not fail over to this destination",
+                    ));
+                }
+                let follow_kind = self.destinations.get(&to).ok_or_else(|| {
+                    validation(
+                        "destination_not_configured",
+                        "destination is not configured",
+                    )
+                })?;
+                let mut clone = notification.clone();
+                clone.destinations = vec![to.clone()];
+                let follow_plan = self.dispatcher.preflight(&clone).map_err(|_| {
+                    validation(
+                        "invalid_failover",
+                        "failover destination cannot represent any supplied format",
+                    )
+                })?;
+                let follow_format = follow_plan.selected_format(&to).ok_or_else(|| {
+                    validation(
+                        "invalid_failover",
+                        "failover destination cannot represent any supplied format",
+                    )
+                })?;
+                let failover = FailoverPlan::new(
+                    to,
+                    follow_kind.as_str(),
+                    follow_format.as_str(),
+                    actor.application_id().to_owned(),
+                )?;
+                delivery = delivery.with_failover(failover);
+            } else if self.storage.failover_enabled {
+                let target = self
+                    .storage
+                    .failover_target(destination)
+                    .map(ToOwned::to_owned);
                 if let Some(to) = target
                     && to != *destination
                     && !notification.destinations.contains(&to)
@@ -145,7 +190,7 @@ impl DurableRuntime {
                             to,
                             follow_kind.as_str(),
                             follow_format.as_str(),
-                            approved_by,
+                            "operator-config",
                         )?;
                         delivery = delivery.with_failover(failover);
                     }
@@ -255,14 +300,42 @@ impl DurableRuntime {
             let leased = self.lease_batch_or_abort(actor, &batch_rows).await?;
             match self.batch_send_plan(notification, &leased) {
                 Ok((clone, clone_plan)) => {
-                    let results = self.dispatcher.send_batch(&clone, &clone_plan).await;
-                    for ((row, lease), result) in leased.into_iter().zip(results) {
+                    // Revalidate EVERY batch lease immediately before
+                    // sending: a lease lost here (expired while leasing/
+                    // preflighting, or superseded) aborts the whole batch
+                    // before any network I/O, returning the held leases
+                    // to pending via abort_leases.
+                    let mut leases_valid = true;
+                    for lease in leased.iter().map(|(_, lease)| lease) {
+                        if self
+                            .ledger
+                            .validate_lease(&lease.attempt_id, &lease.lease_id)
+                            .await
+                            .is_err()
+                        {
+                            leases_valid = false;
+                            break;
+                        }
+                    }
+                    if !leases_valid {
+                        self.abort_leases(actor, &leased).await;
+                        return Err(LedgerError::LeaseLost);
+                    }
+                    let outcomes = self
+                        .dispatcher
+                        .send_batch_detailed(&clone, &clone_plan)
+                        .await;
+                    for ((row, lease), outcome) in leased.into_iter().zip(outcomes) {
+                        let result = outcome.result;
                         let recorded = self
                             .ledger
                             .record_attempt_result(
                                 &lease.attempt_id,
                                 &lease.lease_id,
-                                AttemptOutcome::from_destination_result(&result, None),
+                                AttemptOutcome::from_destination_result(
+                                    &result,
+                                    outcome.retry_after_ms,
+                                ),
                             )
                             .await?;
                         if let Some(failover_id) = recorded.failover_delivery_id
@@ -460,8 +533,8 @@ impl DurableRuntime {
         self.ledger
             .validate_lease(&lease.attempt_id, &lease.lease_id)
             .await?;
-        let results = self.dispatcher.send_batch(&clone, &plan).await;
-        let result = results
+        let outcomes = self.dispatcher.send_batch_detailed(&clone, &plan).await;
+        let outcome = outcomes
             .into_iter()
             .next()
             .ok_or_else(|| validation("transport", "delivery produced no result"))?;
@@ -470,7 +543,7 @@ impl DurableRuntime {
             .record_attempt_result(
                 &lease.attempt_id,
                 &lease.lease_id,
-                AttemptOutcome::from_destination_result(&result, None),
+                AttemptOutcome::from_destination_result(&outcome.result, outcome.retry_after_ms),
             )
             .await?;
         match recorded.failover_delivery_id {
@@ -505,6 +578,9 @@ impl DurableRuntime {
                 AttemptOutcome::Rejected {
                     http_status: 422,
                     retry_after_ms: None,
+                    // Synthetic permission/config rejection: never a
+                    // failover trigger.
+                    suppress_failover: true,
                 },
             )
             .await
@@ -528,19 +604,31 @@ pub(crate) fn assemble_results(
 ) -> LedgerResult<Vec<DestinationResult>> {
     let mut results = Vec::with_capacity(notification.destinations.len());
     for (ordinal, destination) in notification.destinations.iter().enumerate() {
-        let mut lineage: Vec<&DeliveryRecord> = outcome
+        // Choose the effective delivery by source_delivery_id lineage,
+        // never by timestamp/id ordering: start at the primary row
+        // (no source) and follow failover links (a row whose
+        // source_delivery_id points at the current row) to the end of
+        // the chain. Equal timestamps therefore cannot resurrect a
+        // superseded primary.
+        let mut effective = outcome
             .deliveries
             .iter()
-            .filter(|delivery| delivery.ordinal == ordinal)
-            .collect();
-        lineage.sort_by(|left, right| {
-            left.created_at_ms
-                .cmp(&right.created_at_ms)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        let effective = lineage
-            .last()
+            .filter(|delivery| delivery.ordinal == ordinal && delivery.source_delivery_id.is_none())
+            .min_by(|left, right| left.id.cmp(&right.id))
             .ok_or(LedgerError::NotFound { entity: "delivery" })?;
+        for _ in 0..outcome.deliveries.len() {
+            let Some(next) = outcome
+                .deliveries
+                .iter()
+                .filter(|delivery| {
+                    delivery.source_delivery_id.as_deref() == Some(effective.id.as_str())
+                })
+                .min_by(|left, right| left.id.cmp(&right.id))
+            else {
+                break;
+            };
+            effective = next;
+        }
         let (status, error_code) = wire_status(effective);
         if matches!(
             effective.status,
@@ -596,5 +684,233 @@ fn stored_error_code(delivery: &DeliveryRecord) -> &'static str {
         Some("dead_letter" | "retry_exhausted") => "dead_letter",
         Some("payload_expired") => "payload_expired",
         _ => "transport",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::json;
+    use vaelsend_core::{
+        DeliveryConfig, DestinationConfig, Dispatcher, DriverKind, NotificationDriver,
+        NotificationFormat, Severity,
+    };
+    use vaelsend_ledger::{
+        AdmissionOutcome, DeliveryStatus, Ledger, LedgerConfig, NotificationMode,
+        NotificationStatus,
+    };
+
+    use super::*;
+    use crate::audit::AuditSinkHandle;
+    use crate::auth::{AuthConfig, DestinationAllowlist, Role, Scope};
+    use crate::durable::audit_sink::DurableAuditSink;
+    use crate::durable::config::StorageConfig;
+
+    fn test_delivery(
+        id: &str,
+        destination: &str,
+        kind: &str,
+        format: &str,
+        status: DeliveryStatus,
+        source: Option<&str>,
+    ) -> DeliveryRecord {
+        DeliveryRecord {
+            id: id.to_owned(),
+            notification_id: "vsn_test".to_owned(),
+            ordinal: 0,
+            planned_destination: "primary".to_owned(),
+            destination: destination.to_owned(),
+            driver_kind: kind.to_owned(),
+            selected_format: format.to_owned(),
+            status,
+            attempt_count: 1,
+            cycle_attempt_count: 1,
+            manual_replays: 0,
+            failover_destination: None,
+            failover_kind: None,
+            failover_format: None,
+            failover_approved_by: None,
+            source_delivery_id: source.map(ToOwned::to_owned),
+            lease_expires_at_ms: None,
+            next_attempt_at_ms: None,
+            last_attempt_at_ms: Some(100),
+            last_http_status: Some(200),
+            last_error_code: None,
+            provider_id: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        }
+    }
+
+    #[test]
+    fn assemble_results_follows_failover_lineage_not_timestamps() {
+        // Equal timestamps and adversarial ids: timestamp/id ordering
+        // would pick the primary ("zzz-...") over the failover
+        // ("aaa-..."); lineage (source_delivery_id) must win.
+        let primary = test_delivery(
+            "zzz-primary",
+            "primary",
+            "webhook",
+            "webhook",
+            DeliveryStatus::FailedOver,
+            None,
+        );
+        let failover = test_delivery(
+            "aaa-failover",
+            "backup",
+            "slack",
+            "message",
+            DeliveryStatus::Accepted,
+            Some("zzz-primary"),
+        );
+        let notification = Notification {
+            title: None,
+            body: None,
+            severity: Severity::Info,
+            tags: vec![],
+            destinations: vec!["primary".to_owned()],
+            markdown: None,
+            html: None,
+            card: None,
+            message: None,
+            email: None,
+            push: None,
+            webhook_payload: Some(json!({"a": 1})),
+        };
+        let outcome = AdmissionOutcome {
+            notification_id: "vsn_test".to_owned(),
+            app_id: "app".to_owned(),
+            idempotency_key: Some("k".to_owned()),
+            request_fingerprint: "0".repeat(64),
+            mode: NotificationMode::Sync,
+            status: NotificationStatus::Completed,
+            created_at_ms: 100,
+            scheduled_at_ms: None,
+            expires_at_ms: None,
+            replayed: false,
+            deliveries: vec![primary, failover],
+        };
+        let results = assemble_results(&notification, &outcome).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, CoreStatus::Accepted);
+        assert_eq!(results[0].destination, "primary");
+        assert_eq!(results[0].kind, "slack");
+        assert_eq!(results[0].selected_format, "message");
+    }
+
+    /// A driver whose preflight `can_represent` sleeps, used to expire
+    /// batch leases deterministically between leasing and sending.
+    struct SlowDriver {
+        payload_called: Arc<AtomicBool>,
+    }
+
+    impl NotificationDriver for SlowDriver {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Webhook
+        }
+
+        fn supported_formats(&self) -> &'static [NotificationFormat] {
+            &[NotificationFormat::Webhook, NotificationFormat::Text]
+        }
+
+        fn can_represent(&self, notification: &Notification, format: NotificationFormat) -> bool {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            self.supported_formats().contains(&format) && notification.has_format(format)
+        }
+
+        fn payload(
+            &self,
+            _notification: &Notification,
+            _format: NotificationFormat,
+        ) -> serde_json::Value {
+            self.payload_called.store(true, Ordering::SeqCst);
+            json!({"slow": true})
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_lease_expiry_before_send_aborts_without_dispatch() {
+        let payload_called = Arc::new(AtomicBool::new(false));
+        let driver: Arc<dyn NotificationDriver> = Arc::new(SlowDriver {
+            payload_called: Arc::clone(&payload_called),
+        });
+        let destination = DestinationConfig::new(
+            "slow-dest",
+            "webhook",
+            "http://127.0.0.1:9/hook",
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let dispatcher = Dispatcher::with_drivers(
+            vec![destination.clone()],
+            &DeliveryConfig::default(),
+            vec![(DriverKind::Webhook, driver)],
+        )
+        .unwrap();
+        let ledger = Arc::new(
+            Ledger::open_sqlite(
+                ":memory:",
+                LedgerConfig {
+                    default_lease_ttl_ms: 100,
+                    ..LedgerConfig::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let runtime = Arc::new(DurableRuntime {
+            ledger: Arc::clone(&ledger),
+            dispatcher: dispatcher.clone(),
+            auth: AuthConfig::local_trust(),
+            destinations: BTreeMap::from([("slow-dest".to_owned(), DriverKind::Webhook)]),
+            storage: StorageConfig {
+                lease_ttl_ms: 100,
+                ..StorageConfig::default()
+            },
+            audit: AuditSinkHandle::noop(),
+            audit_sink: Arc::new(DurableAuditSink::new(Arc::clone(&ledger))),
+        });
+        let actor = Actor::new(
+            "app-test",
+            Role::Sender,
+            vec![Scope::Send],
+            DestinationAllowlist::AllConfigured,
+        );
+        let notification = Notification {
+            title: None,
+            body: None,
+            severity: Severity::Info,
+            tags: vec![],
+            destinations: vec!["slow-dest".to_owned()],
+            markdown: None,
+            html: None,
+            card: None,
+            message: None,
+            email: None,
+            push: None,
+            webhook_payload: Some(json!({"a": 1})),
+        };
+        let plan = dispatcher.preflight(&notification).unwrap();
+        let error = runtime
+            .dispatch_sync(&actor, &notification, &plan, b"{}", Some("k1".to_owned()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "lease_lost", "{error:?}");
+        assert!(
+            !payload_called.load(Ordering::SeqCst),
+            "no send may occur after every batch lease failed revalidation"
+        );
+        // After the lease TTL elapses, recovery settles it as unknown.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        ledger.recover_expired_leases(10).await.unwrap();
+        let stored = ledger
+            .get_by_idempotency("app-test", "k1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.deliveries[0].status, DeliveryStatus::Unknown);
     }
 }

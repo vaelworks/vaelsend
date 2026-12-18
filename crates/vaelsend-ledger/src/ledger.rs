@@ -28,9 +28,9 @@ use crate::error::LedgerError;
 use crate::model::{
     AdmissionOutcome, AdmissionRequest, AsyncAdmission, AttemptLease, AttemptOutcome,
     AttemptRecord, AttemptState, AuditRecord, CircuitRecord, CircuitState, DeliveryRecord,
-    DeliveryStatus, DueDelivery, ListNotificationsQuery, NotificationMode, NotificationRecord,
-    NotificationStatus, PlannedDelivery, RecordedOutcome, TimelineEntry, validate_actor,
-    validate_app_id, validate_idempotency_key, validate_key_id,
+    DeliveryStatus, DueDelivery, ListNotificationsQuery, MAX_RETRY_AFTER_HOLD_MS, NotificationMode,
+    NotificationRecord, NotificationStatus, PlannedDelivery, RecordedOutcome, TimelineEntry,
+    validate_actor, validate_app_id, validate_idempotency_key, validate_key_id,
 };
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1984,6 +1984,13 @@ impl Ledger {
         if let (Some(fo_destination), Some(fo_kind), Some(fo_format), Some(approved_by)) =
             &failover_fields
             && ctx.delivery.source_delivery_id.is_none()
+            && !matches!(
+                ctx.outcome,
+                AttemptOutcome::Rejected {
+                    suppress_failover: true,
+                    ..
+                }
+            )
         {
             let blocked = circuit_blocked_tx(
                 tx,
@@ -2066,14 +2073,40 @@ impl Ledger {
         let retryable = ctx.notification.mode == NotificationMode::Async
             && (ctx.outcome.rejection_is_retryable()
                 || (self.config.allow_ambiguous_5xx_retry && ctx.outcome.is_ambiguous_5xx()));
-        if retryable && ctx.delivery.cycle_attempt_count < retry_policy.max_attempts {
+        let provider_delay_ms = ctx.retry_after_ms.unwrap_or(0);
+        if retryable && provider_delay_ms > MAX_RETRY_AFTER_HOLD_MS {
+            // Overlong provider hold: dead-letter rather than clamping the
+            // delay down and retrying earlier than the provider indicated.
+            // An operator can replay after the provider window passes.
+            tx_exec(
+                            tx,
+                            "UPDATE vs_deliveries SET status = 'dead_letter', lease_id = NULL, lease_owner = NULL, lease_expires_at_ms = NULL, next_attempt_at_ms = NULL, last_http_status = ?, last_error_code = ?, updated_at_ms = ? WHERE id = ?",
+                            bind_opt_i64(QueryOptions::new(), ctx.http_status)
+                                .bind_text("retry_after_too_long")
+                                .bind_i64(now_ms)
+                                .bind_text(ctx.delivery.id.clone()),
+                        )
+                        .await?;
+            write_audit(
+                tx,
+                AuditDraft::new("dead_lettered", "system")
+                    .notification(ctx.notification.id.clone())
+                    .delivery(ctx.delivery.id.clone())
+                    .attempt(ctx.attempt.id.clone())
+                    .destination(ctx.delivery.destination.clone())
+                    .detail("retry_after_too_long")
+                    .metadata(json!({"retry_after_ms": provider_delay_ms})),
+                now_ms,
+            )
+            .await?;
+        } else if retryable && ctx.delivery.cycle_attempt_count < retry_policy.max_attempts {
+            // Never retry earlier than the provider indicated: the delay
+            // is the max of bounded backoff and the provider delay.
             let mut delay = retry_policy.delay_for_attempt(
                 ctx.delivery.cycle_attempt_count.max(1),
                 self.config.random_u64(),
             );
-            if let Some(retry_after) = ctx.retry_after_ms {
-                delay = delay.max(retry_after.min(3_600_000));
-            }
+            delay = delay.max(provider_delay_ms);
             let next_attempt_at_ms = now_ms.saturating_add(delay);
             tx_exec(
                             tx,
@@ -2204,6 +2237,7 @@ impl Ledger {
             AttemptOutcome::Rejected {
                 http_status,
                 retry_after_ms,
+                ..
             } => (
                 Some(i64::from(*http_status)),
                 outcome.error_code().map(ToOwned::to_owned),
