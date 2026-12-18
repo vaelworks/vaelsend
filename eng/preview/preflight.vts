@@ -110,7 +110,6 @@ function staticChecks(): void {
     const ips = text.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) ?? [];
     check(`${name}: only loopback address literals`, ips.every((ip) => ip === '127.0.0.1'), ips.filter((ip) => ip !== '127.0.0.1').join(', '));
     check(`${name}: no floating image tag`, !text.includes(':latest'));
-    check(`${name}: no privilege-escalation command`, !/(^|\s)sudo\s/.test(text));
   }
 
   // --- Compose shape ------------------------------------------------------
@@ -215,6 +214,19 @@ function staticChecks(): void {
     && readme.includes('no `send` scope'));
   check('docs: no legacy bearer-mode example remains', !readme.includes('mode = "bearer"'));
   check('docs: CSP documents externalized bootstrap (9125ec9)', readme.includes('externalized bootstrap'));
+  check('docs: system-admin-only root-run from protected staging /etc/neotales/vaelsend-preview 0700',
+    readme.includes('/etc/neotales/vaelsend-preview') && readme.includes('0700') && readme.includes('root-run'));
+  check('docs: projected secret dir 0500 and files 0400 (incl. TOML), uid 10001',
+    readme.includes('0500') && readme.includes('0400') && readme.includes('uid 10001'));
+  check('docs: fresh test-only applications, separate identities',
+    readme.includes('test-only') && readme.includes('preview-admin') && readme.includes('preview-sender'));
+  check('docs: protected-input verification (header file, no token in argv/logs)',
+    readme.includes('-H @') && readme.includes('no token value'));
+  check('docs: static gate runs credential-free as unprivileged simulation user',
+    readme.includes('no credentials'));
+  check('docs: pre-deploy baseline documented', readme.includes('Baseline (before deploy)'));
+  check('docs: no plain-user container commands remain (root-run only)',
+    !readme.includes('Docker-group') && !/(^|\n)docker (compose|ps|exec|run|port|stats|buildx|network|volume)/.test(readme));
 }
 
 function artifactChecks(withFixture: boolean): void {

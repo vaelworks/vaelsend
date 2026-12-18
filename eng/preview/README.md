@@ -65,6 +65,12 @@ Key properties:
   is pinned to `mem_limit` so the budget cannot be borrowed from swap.
 - **Persistence is a named volume**: `vaelsend-preview-data` mounted at
   `/data`, fixed name, preserved across every rollback (see below).
+- **System-admin-only, root-run, from protected staging.** Only
+  `system-admin` deploys — running Compose as root from
+  `/etc/neotales/vaelsend-preview/` (root:root, mode `0700`) holding
+  only reviewed files copied from the reviewed commit. No other
+  account runs these Compose commands, and nothing is edited in place
+  on the VM.
 - **Secret files mount separately from the TOML**: a mandatory
   operator-provisioned read-only directory (system-admin) holds the
   token/key files the TOML references by path (`token_file`, plus any
@@ -138,14 +144,22 @@ each staged binary in the deployment log (outside the repo);
 non-executable staging. The runtime base must match the builder glibc:
 Rust 1.100 on Debian 13 (`debian:trixie-slim`), not bookworm.
 
+This local staging is unprivileged simulation only. For the actual
+deployment, `system-admin` copies the reviewed `eng/preview/` files,
+the staged artifacts, and `ui-build/` into the protected staging
+directory `/etc/neotales/vaelsend-preview/` (root:root, mode `0700`),
+verifies their hashes against the deployment log, and only then runs
+Compose as root from there — reviewed files only, no ad-hoc VM edits.
+
 ## Operator config contract (mounted later by system-admin)
 
 The server config is staged by `system-admin` only. Nobody else reads
 its contents; this plan names **properties**, never values:
 
 - path supplied at deploy time via `VAELSEND_CONFIG_FILE`, mounted by
-  Compose as a read-only secret at `/run/secrets/vaelsend.toml`
-  (mode `0400`, uid 10001);
+  Compose as a read-only secret at `/run/secrets/vaelsend.toml`; staged
+  in the protected parent owned by uid 10001 mode `0400`, so container
+  readability does not depend on Compose honoring secret uid/mode;
 - binds loopback only (the binary also enforces this; Compose passes
   `--bind 127.0.0.1:8080` explicitly);
 - destinations are **synthetic loopback targets only** — names such as
@@ -210,6 +224,21 @@ its contents; this plan names **properties**, never values:
 - delivery bounds kept small (`timeout_ms`, `max_concurrency` within
   the server's own validated limits).
 
+Protected staging layout on the VM (system-admin stages every entry;
+the parent is root-only, the projected directory/files belong to the
+container uid):
+
+```text
+/etc/neotales/vaelsend-preview/     root:root  0700
+├── vaelsend.toml                    uid 10001  0400
+└── vaelsend-secrets/                uid 10001  0500
+    ├── preview-admin-token          uid 10001  0400
+    └── preview-sender-token         uid 10001  0400
+```
+
+(The filled `.env` likewise lives only in this parent, root:root
+`0600`; argv and logs never carry values from any of these files.)
+
 **Referenced secret files live in a separate read-only directory.**
 TOML `*_file` references (each application credential's `token_file`
 in applications mode, and any destination `url_file`/`header_files`)
@@ -228,16 +257,17 @@ modes only, never contents.
 
 **Permission caveats (read mounts and the TOML secret).** Bind mounts
 preserve host ownership and permissions — there is no uid remapping —
-so container uid 10001 must be able to traverse the secrets directory
-and read each referenced file (host owner uid 10001, or group 10001
-with group-read). Likewise, local (non-Swarm) Compose file secrets
-may ignore the declared `uid`/`gid`/`mode` depending on Compose
-version, in which case host file permissions govern the
-`/run/secrets/vaelsend.toml` mount instead. Stage the TOML file
-readable by uid 10001 in its own right (host owner matching uid 10001
-with mode `0600`, or group 10001 with mode `0640`) and verify with the
-in-namespace probes below; never make a real token file world-readable
-to satisfy a mount — fix ownership instead.
+so the staged modes above are the contract: secrets directory owned
+by uid 10001 mode `0500` (traverse+list for the owner only, and the
+mount is read-only besides), each referenced file owned by uid 10001
+mode `0400`. Likewise, local (non-Swarm) Compose file secrets may
+ignore the declared `uid`/`gid`/`mode` depending on Compose version,
+in which case host file permissions govern the
+`/run/secrets/vaelsend.toml` mount instead — which is why the TOML is
+staged owned by uid 10001 mode `0400` in its own right rather than
+relying on the Compose declaration. Verify with the in-namespace
+probes below; never make a real token file world-readable to satisfy
+a mount — fix ownership instead.
 
 **First-start volume ownership.** Let Compose create
 `vaelsend-preview-data` on first `up`: Docker copy-up initializes a
@@ -261,6 +291,11 @@ vjs eng/preview/preflight.vts --require-artifacts --with-fixture
 vjs eng/preview/preflight.vts --derive-host   # resolves vaelsend.<traefik apex> via Atlas eng/vars
 ```
 
+Run this as any unprivileged simulation user: it needs no Docker
+socket, no credentials, and no host access (only the optional
+`--derive-host` mode reads Atlas eng/vars on the operator host, to
+resolve the host exactly as the runbook prescribes).
+
 The static pass asserts: required files present; no `ports:`; no
 floating image tags; loopback-only address literals; proxy in the
 server's namespace; Traefik labels with `websecure` and **no** router
@@ -270,11 +305,14 @@ volume; read-only rootfs; nginx listeners, logging-off, strict CSP
 exactly the 10 locations in the table above, every one requiring and
 forwarding `Authorization` to loopback Rust and nowhere else.
 
-### 2. Capacity and route (on the Traefik VM, Docker-group operator)
+### 2. Baseline, capacity, and route (on the Traefik VM, system-admin only, root-run)
 
-All commands run in `/srv/apps/vaelsend-preview` (checkout of the
-reviewed commit) with the filled `.env` loaded. Stop at the first
-failed gate.
+Every command in this section (and Deploy/Verification/Rollback) is run
+by `system-admin` only, as root, from the protected staging directory
+`/etc/neotales/vaelsend-preview/` (reviewed files only, filled `.env`
+root-only `0600` alongside), with the eng/vars-derived host in
+`VAELSEND_PREVIEW_HOST`. No other account runs Compose here. Stop at
+the first failed gate.
 
 ```bash
 # Allocation sanity (fleet baseline: 12 GiB RAM / 128 GB disk VM).
@@ -282,10 +320,17 @@ free -m
 df -h /
 # Gates: available RAM >= 2048 MiB and available root >= 10 GiB.
 
+# Baseline (before deploy): record current listeners and prove the
+# preview host has no router yet — later probes are diffed against this.
+sudo ss -tlnp
+curl -s -o /dev/null -w '%{http_code}\n' "https://$VAELSEND_PREVIEW_HOST/"
+# Baseline gates: no vaelsend listeners present (8080/8081/8082 belong
+# inside the future namespace only); host answers 404 (no router yet).
+
 # Edge stack healthy, network present, no name collisions, no rival route.
-docker ps --format '{{.Names}}\t{{.Status}}'
-docker network inspect traefik-proxy --format '{{.Name}}'
-docker ps --format '{{.Names}}' | grep -c vaelsend-preview || true
+sudo docker ps --format '{{.Names}}\t{{.Status}}'
+sudo docker network inspect traefik-proxy --format '{{.Name}}'
+sudo docker ps --format '{{.Names}}' | grep -c vaelsend-preview || true
 # Gates: Traefik container running; traefik-proxy exists; zero existing
 # vaelsend-preview-* containers (a previous stack must be rolled back
 # or deliberately adopted first — never run two at once).
@@ -297,17 +342,17 @@ openssl s_client -connect "$VAELSEND_PREVIEW_HOST:443" \
 # Gate: SAN covers the wildcard apex; subject is NOT the Traefik default cert.
 
 # Digest pinning is resolved here and recorded in the deployment log.
-docker buildx imagetools inspect debian:trixie-slim
-docker buildx imagetools inspect nginx:1.28-alpine
+sudo docker buildx imagetools inspect debian:trixie-slim
+sudo docker buildx imagetools inspect nginx:1.28-alpine
 # Set VAELSEND_RUNTIME_IMAGE / VAELSEND_PROXY_IMAGE to
 # <repo>:<exact-tag>@sha256:<digest> from this output. Mismatch with the
 # log from static preflight = stop and re-review.
 
 # Rendered config audit before anything starts.
-docker compose config
+sudo docker compose config
 # Gates: no ports section anywhere; caps as documented; labels show
 # entrypoints=websecure, loadbalancer port 8081, and NO tls key;
-# host equals the eng/vars-derived value.
+# host equals the eng/vars-derived value; secret mounts read-only.
 ```
 
 Also confirm, by attestation from system-admin (names, sizes, and modes
@@ -320,7 +365,10 @@ by uid 10001; `[auth]` applications mode is enabled server-side with
 exactly the two review identities above (`preview-admin`:
 history+admin scopes, no send, empty allowlist; `preview-sender`:
 send only, synthetic-only allowlist), attested by id/role/scopes/
-allowlist — never by credential value; destinations are synthetic
+allowlist — never by credential value. The credential files are fresh
+test-only credentials minted for this preview only (never production
+application credentials), and are revoked/removed after it.
+Destinations are synthetic
 loopback only; and persistence is under `/data`. If any property
 cannot be attested, the deploy does not start. (A server that boots
 successfully with `[auth]` configured has already proven its
@@ -329,11 +377,13 @@ closed on an unreadable or invalid token file.)
 
 ## Deploy
 
+System-admin only, root-run from the protected staging directory:
+
 ```bash
-docker compose build
-docker compose up -d
+sudo docker compose build
+sudo docker compose up -d
 # Synthetic dispatch tests only:
-docker compose --profile synthetic up -d
+sudo docker compose --profile synthetic up -d
 ```
 
 Re-running `up -d` against an unchanged stack is the no-op check: it
@@ -346,6 +396,13 @@ started for a plain admin-UI review.
 Run every row; any unexpected success on a refusal row, or any admin
 data without server-side authentication, means **roll back first,
 investigate second**.
+
+Credentials are protected input only: system-admin stages one-line
+header files in the protected parent (mode `0400`, e.g.
+`preview-admin.header` containing the `Authorization:` line), probes
+pass them with `curl -H @<file>` — no token value ever appears in
+argv, shell history, or logs — and the header files are deleted when
+the session ends. The bogus-token probe uses a synthetic fake value.
 
 ### Edge (through Traefik TLS, no `-k`)
 
@@ -366,23 +423,23 @@ investigate second**.
 ### Inside the shared namespace (loopback only)
 
 ```bash
-docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8082/healthz
+sudo docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8082/healthz
 # 200 "ok" — internal listener only.
 
-docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/up
+sudo docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/up
 # 200 — Rust itself, reachable solely from inside the namespace.
 
 # First-start ownership/readability gates (metadata and exit codes only;
 # never cat a secret file to "check" it):
-docker compose exec vaelsend-server test -w /data && echo "volume writable by uid 10001"
-docker compose exec vaelsend-server test -r /run/secrets/vaelsend.toml && echo "toml readable"
-docker compose exec vaelsend-server test -r /run/secrets/vaelsend-secrets/<attested-file-name>
+sudo docker compose exec vaelsend-server test -w /data && echo "volume writable by uid 10001"
+sudo docker compose exec vaelsend-server test -r /run/secrets/vaelsend.toml && echo "toml readable"
+sudo docker compose exec vaelsend-server test -r /run/secrets/vaelsend-secrets/<attested-file-name>
 # ^ repeat per attested referenced file (names only, from system-admin).
-docker compose exec vaelsend-server ls -l /run/secrets/vaelsend.toml /run/secrets/vaelsend-secrets
+sudo docker compose exec vaelsend-server ls -l /run/secrets/vaelsend.toml /run/secrets/vaelsend-secrets
 # Names/sizes/modes only — this is the diagnostic if the uid/gid/mode
 # caveat above applies on this Compose version.
 
-docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/v1/admin/history
+sudo docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/v1/admin/history
 # Refused by the SERVER (401/403) with no Authorization header sent:
 # proves server-side auth does not trust the loopback peer.
 ```
@@ -392,10 +449,10 @@ root instead of copy-up from the image — stop the stack, fix ownership
 once with the pinned runtime image, and re-probe before proceeding:
 
 ```bash
-docker compose stop vaelsend-server vaelsend-proxy
-docker run --rm -v vaelsend-preview-data:/data --entrypoint chown \
+sudo docker compose stop vaelsend-server vaelsend-proxy
+sudo docker run --rm -v vaelsend-preview-data:/data --entrypoint chown \
   "$VAELSEND_RUNTIME_IMAGE" 10001:10001 /data
-docker compose up -d
+sudo docker compose up -d
 ```
 
 Never "fix" a mount by widening permissions to world-writable or
@@ -404,17 +461,17 @@ world-readable; fix ownership to uid/gid 10001 instead.
 ### Off-namespace refusals
 
 ```bash
-docker compose ps
-docker port vaelsend-preview-server || true
-docker port vaelsend-preview-proxy || true
+sudo docker compose ps
+sudo docker port vaelsend-preview-server || true
+sudo docker port vaelsend-preview-proxy || true
 # Both empty: no host port is published by this stack.
 
-docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}'
+sudo docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}'
 # Within the documented caps; fixture present only under its profile.
 
 # From the Traefik container, the Rust port must refuse on the container IP:
-docker exec "$(docker ps -qf name=traefik)" wget -qO- \
-  "http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' vaelsend-preview-server):8080/up" \
+sudo docker exec "$(sudo docker ps -qf name=traefik)" wget -qO- \
+  "http://$(sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' vaelsend-preview-server):8080/up" \
   || echo "refused as expected"
 ```
 
@@ -425,41 +482,46 @@ Authorization value can be logged by that layer; the Rust server logs
 no header values either. Confirm without printing secrets into tickets:
 
 ```bash
-docker compose logs --since 10m 2>/dev/null | grep -ci authorization
+sudo docker compose logs --since 10m 2>/dev/null | grep -ci authorization
 # Gate: 0. Never paste raw logs anywhere; counts and redacted excerpts only.
 ```
 
 ## Rollback
 
 Rollback means: withdraw the route, stop the stack, **preserve the
-volume**. In order:
+volume**. System-admin only, root-run from the protected staging
+directory, in order:
 
 1. **Withdraw the route first.** Stop the namespace-owning server
    container — its Traefik labels are the discovery surface, so the
    router disappears from the edge immediately:
 
    ```bash
-   docker compose stop vaelsend-server vaelsend-proxy
+   sudo docker compose stop vaelsend-server vaelsend-proxy
    ```
 
 2. **Stop the stack without touching data:**
 
    ```bash
-   docker compose --profile synthetic down
+   sudo docker compose --profile synthetic down
    ```
 
    `down` **without `-v`** keeps the named volume. Never run
-   `down -v`, never `docker volume rm vaelsend-preview-data`, and never
+   `down -v`, never `sudo docker volume rm vaelsend-preview-data`, and never
    prune volumes as part of a preview rollback. Weekly host cleanup
    likewise never deletes named volumes; volume deletion is a separate,
    reviewed action after inspection.
 3. **Confirm the withdrawal:** `curl -s -o /dev/null -w '%{http_code}\n'
    "https://$VAELSEND_PREVIEW_HOST/"` now returns Traefik's `404`, and
-   `docker volume inspect vaelsend-preview-data` still succeeds.
+   `sudo docker volume inspect vaelsend-preview-data` still succeeds.
 4. **Redeploy the previous reviewed build** by restaging its artifacts
-   (previous binaries + previous `ui/build`), rebuilding images, and
-   repeating the verification table. Images are retained locally after
-   rollback for forensics; do not delete them during an incident.
+   (previous binaries + previous `ui/build`) into the protected staging
+   directory (hashes verified, reviewed files only), rebuilding
+   images, and repeating the verification table. Images are retained
+   locally after rollback for forensics; do not delete them during an
+   incident. Staged credential/header files stay in the protected
+   parent for investigation until a separate reviewed cleanup removes
+   them.
 5. The preserved volume is inspected (and only then pruned, if ever) by
    a separate reviewed step with its contents handled as sensitive
    operational data, synthetic or not.
@@ -482,8 +544,10 @@ the integrated build and re-verified with `preflight.vts`:
    the separate synthetic-only `preview-sender` above) and the admin
    role/scope guards are implemented server-side in the integrated
    build, and sender, legacy-bearer, and local-trust actors are
-   refused across the admin API. But production ships no `AdminStore`
-   implementation: with no durable ledger adapter wired, every admin
+   refused across the admin API. A durable `LedgerAdminStore`
+   implementation exists in the integrated build, but the shipped
+   binary wires no store yet (the runtime branch owns that wiring):
+   with no store wired into the binary, every admin
    endpoint fails closed `503` after auth — never simulate data. This
    preview therefore deploys only once the ledger adapter is wired and
    persisted under `/data`; the bogus-token (`401`), sender-token
