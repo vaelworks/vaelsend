@@ -39,7 +39,12 @@
     type UpdateProviderRequest,
     type UpdateTemplateRequest,
   } from "$lib/api/types";
-  import { deriveVolume, outcomeTotals } from "$lib/analytics";
+  import {
+    deriveVolume,
+    historyScope,
+    outcomeTotals,
+    sumVolume,
+  } from "$lib/analytics";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import * as Button from "$lib/components/ui/button/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
@@ -124,6 +129,16 @@
   const canReplayNow = $derived(session !== null && canReplay(session.role));
   const volume = $derived(deriveVolume(historyItems));
   const totals = $derived(outcomeTotals(historyItems));
+  // Caption figures sum only the plotted 24-hour buckets; the loaded
+  // history can span longer, and its scope is disclosed alongside.
+  const chartTotals = $derived(sumVolume(volume));
+  const loadedScope = $derived(historyScope(historyItems));
+  const loadedScopeText = $derived(
+    (loadedScope.spanHours > 0
+      ? `Loaded history: ${loadedScope.count} deliveries spanning ${loadedScope.spanHours} hours`
+      : `Loaded history: ${loadedScope.count} deliveries`) +
+      (isSimulation ? " · simulation" : ""),
+  );
 
   const destinationNames = $derived(
     [...new Set(historyItems.map((h) => h.destination))].sort(),
@@ -834,10 +849,10 @@
                   Volume — last 24 hours (hourly)
                 </Card.Title>
                 <Card.Description>
-                  Stacked by outcome: accepted {totals.accepted} · rejected {totals.rejected}
-                  · unknown {totals.unknown} · queued {totals.queued}
-                  {#if isSimulation}
-                    · simulation{/if}
+                  Last 24 hours by outcome: accepted {chartTotals.accepted} · rejected
+                  {chartTotals.rejected}
+                  · unknown {chartTotals.unknown} · queued {chartTotals.queued}
+                  · {loadedScopeText}
                 </Card.Description>
               </Card.Header>
               <Card.Content>

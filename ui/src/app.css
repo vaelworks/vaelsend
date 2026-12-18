@@ -175,7 +175,7 @@
   }
   /* SvelteKit's aria-live announcer. The runtime creates it with an
      inline style attribute (stripped at build time by
-     eng/externalize-bootstrap.mjs); these are the same declarations,
+     eng/externalize-bootstrap.vts); these are the same declarations,
      kept here so it stays visually hidden under a strict CSP. */
   #svelte-announcer {
     position: absolute;

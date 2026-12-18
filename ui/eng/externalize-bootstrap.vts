@@ -11,7 +11,8 @@
  * `build/_app/immutable/bootstrap-<sha256[:10]>.js` (served by the
  * immutable-assets location) and replaced with a `<script src>` tag.
  *
- * Plain-JS, dependency-free: runs under VaelJS (`vjs`) or Node.
+ * VaelJS script (`.vts`, run with `vjs`): a failed run fails the build —
+ * there is deliberately no fallback runner masking build errors.
  * Idempotent — a second run finds no inline scripts and changes nothing.
  */
 import { createHash } from "node:crypto";
