@@ -327,6 +327,7 @@ async fn seed_async_dead_letter(
             AttemptOutcome::Rejected {
                 http_status: 429,
                 retry_after_ms: None,
+                suppress_failover: false,
             },
         )
         .await
@@ -3975,6 +3976,7 @@ async fn durable_ledger_admin_store_http_persistence_and_restart() {
         AttemptOutcome::Rejected {
             http_status: 400,
             retry_after_ms: None,
+            suppress_failover: false,
         },
     )
     .await;

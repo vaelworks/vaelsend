@@ -455,6 +455,7 @@ mod tests {
                 AttemptOutcome::Rejected {
                     http_status: 429,
                     retry_after_ms: None,
+                    suppress_failover: false,
                 },
             )
             .await

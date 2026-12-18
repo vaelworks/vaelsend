@@ -872,6 +872,7 @@ mod tests {
             },
             audit: AuditSinkHandle::noop(),
             audit_sink: Arc::new(DurableAuditSink::new(Arc::clone(&ledger))),
+            admin_store: crate::admin_store::AdminStoreHandle::absent(),
         });
         let actor = Actor::new(
             "app-test",
