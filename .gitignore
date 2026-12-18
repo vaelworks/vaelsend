@@ -1,0 +1,8 @@
+/target
+# Real operator config may carry webhook header tokens; only the example
+# (config.example.toml, fake local endpoints) is committed.
+/vaelsend.toml
+*.local.toml
+.env
+.env.*
+!.env.example

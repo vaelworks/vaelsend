@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/vaelsend-core",
+  "apps/vaelsend-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["Vaelworks Contributors"]
+repository = "https://github.com/vaelworks/vaelsend"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+
+[workspace.dependencies]
+vaelsend-core = { path = "crates/vaelsend-core" }
+# `laravel-rust` is the HTTP server stack (routing, middleware, container,
+# error handling). Handlers are Laravel handlers; the crate re-exports Axum
+# types, but this workspace deliberately does not take a direct `axum`
+# dependency — the server is a Laravel application, not a bare Axum server.
+laravel-rust = { version = "=0.4.0", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+toml = "0.8"
+url = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

@@ -1,0 +1,277 @@
+# VaelSend
+
+![VaelSend](https://raw.githubusercontent.com/neotales/brand/main/assets/logo.png)
+
+Local-trust notification relay: one strict `POST /v1/notifications` fans a
+notification out to operator-preconfigured destinations — generic webhooks,
+Slack, Microsoft Teams, and Discord — over a `laravel-rust` application
+bound to loopback only.
+
+VaelSend is a first slice. It answers one question well: *given a validated
+notification in one of several typed formats, make at most one delivery
+attempt per named destination per batch (no delivery guarantee) using its
+best supported representation, and report per-destination outcomes honestly.*
+
+## Trust model (read this first)
+
+- **Loopback only.** The server refuses any non-loopback bind address
+  (config file, `--bind`, and `VAELSEND_BIND` are all validated). It is
+  meant to be reached by local processes on the same machine.
+- **No authentication in this slice.** Anyone who can connect to the
+  loopback port can send to every configured destination. That is the
+  documented local-trust boundary: do not port-forward, proxy, or tunnel
+  this port to a network you do not fully trust. Auth is on the roadmap.
+- **No caller-supplied URLs.** Requests name destinations; the operator's
+  config file supplies URLs and static headers. Unknown destination names
+  are rejected before anything is sent.
+- **Secrets stay in config.** Configured URLs and header values (webhook
+  tokens) are never logged or echoed in responses; downstream response
+  bodies are never echoed either. Keep the real config (`vaelsend.toml`)
+  out of git — it is git-ignored; only `config.example.toml` (fake local
+  endpoints) is committed.
+- **No redirects, no retries.** The delivery client never follows
+  redirects (a `3xx` is a `rejected` result), and implicit transport
+  retries are explicitly disabled (`reqwest::retry::never()`): one batch
+  makes at most one attempt per destination. **Duplicate risk:** if a
+  caller retries a batch whose outcome it did not see (for example after
+  an `unknown`/timeout result, where delivery may already have happened),
+  destinations can receive duplicates. Callers that need deduplication
+  must use idempotency keys at their destinations — VaelSend does not
+  add any.
+
+## Quick start
+
+```bash
+# Terminal 1: fake local receivers on 127.0.0.1:18081 (/ok, /fail, /slow, …)
+cargo run -p vaelsend-server --example fixture_receiver
+
+# Terminal 2: the server, using the sample config (fake local endpoints)
+cargo run -p vaelsend-server -- --config config.example.toml
+
+# Terminal 3: partial-failure example — HTTP 200, first accepted, second rejected
+curl -s http://127.0.0.1:8080/v1/notifications \
+  -H 'content-type: application/json' \
+  -d '{"title":"Deploy finished","body":"Build 42 is live.",
+       "destinations":["local-webhook","local-broken"],
+       "severity":"warning","tags":["prod","ci"]}'
+```
+
+Expected shape (status `200` even though one delivery failed):
+
+```json
+{"results":[
+  {"destination":"local-webhook","kind":"webhook","status":"accepted","selected_format":"text","http_status":200},
+  {"destination":"local-broken","kind":"webhook","status":"rejected","selected_format":"text","http_status":500}
+]}
+```
+
+The same call as a runnable example binary:
+
+```bash
+cargo run -p vaelsend-server --example send_notification -- --severity warning --tags prod,ci
+```
+
+Health check: `GET /up` (Laravel health route, `200` once serving).
+
+## API: `POST /v1/notifications`
+
+One JSON object, at most **16,384 bytes**. Unknown fields anywhere
+(outside arbitrary-JSON payloads, below) are rejected. Explicit `null`
+for any known field is rejected — omit the field instead. Every supplied
+variant is validated even if a destination does not select it.
+
+### Fields
+
+| Field | Required | Schema / limits |
+|---|---|---|
+| `destinations` | yes | Array of 1–16 distinct, non-blank preconfigured destination names. Order is preserved in results. |
+| `title` + `body` | paired, optional | The legacy text fallback. Provide **both or neither**, each non-blank: `title` ≤ 200 chars (no control chars), `body` ≤ 4,000 chars (control chars other than `\n \r \t` rejected). |
+| `severity` | no | `info` (default), `warning`, `error`, or `critical`. |
+| `tags` | no | Array ≤ 8 distinct tags; each trimmed, non-blank, ≤ 32 chars, no control chars. |
+| `markdown` | one content source required overall | Non-blank string ≤ 8,000 chars (`\n \r \t` allowed). |
+| `html` | optional | Non-blank string ≤ 16,000 chars. Validated and carried, but **no built-in driver supports it yet** (future email driver). |
+| `card` | optional | Object `{"title": non-blank ≤200, "text": non-blank ≤4,000, "facts"?: [{"name": non-blank trimmed ≤64 distinct, "value": non-blank ≤256}] ≤8}`. Unknown keys rejected. |
+| `message` | optional | Object with at least one of: `text` (non-blank ≤4,000), `blocks` (array ≤8 of arbitrary JSON), `embeds` (array ≤8 of arbitrary JSON). Unknown keys rejected; the contents of `blocks`/`embeds` are arbitrary JSON bounded by depth ≤8 and ≤256 nodes. |
+| `email` | optional | Object `{"subject": non-blank ≤200, "text"?: non-blank ≤4,000, "html"?: non-blank ≤16,000}` with at least one of `text`/`html`. **No built-in driver supports it yet.** |
+| `push` | optional | Object `{"title": non-blank ≤128, "body": non-blank ≤4,000}`. **No built-in driver supports it yet.** |
+| `webhook` | optional | Object with exactly one key, `payload`: a JSON **object** of arbitrary content (depth ≤8, ≤256 nodes; `null`s allowed inside). Sent **verbatim** to generic-webhook destinations — no envelope is added and nothing in it can override destination URL/headers (transport overrides such as extra keys next to `payload` are rejected). |
+
+At least one content source is required: the `title`/`body` pair **or**
+at least one variant (variants-only requests are valid and common).
+Bodies over a 1 MiB transport cap are also rejected `413` before parsing;
+the 16 KiB notification bound is the `payload_too_large` contract below.
+
+### Format selection (per destination, deterministic)
+
+Each driver publishes a preference list (`text` always last). For every
+destination, VaelSend selects the first preferred format the request
+supplies **and** the driver can represent without dropping content. If a
+driver can carry only part of a format (see `message` below), that format
+is skipped for that destination and the next preference is tried. Every
+result reports `selected_format`. Variants not selected for a destination
+are not sent to it — that is the point of supplying alternatives — and
+`selected_format` says exactly what was used. Nothing is silently
+converted or dropped within a selected format.
+
+Representability also enforces **provider limits on generated fields** —
+never by truncating, always by skipping to the next preference or failing
+preflight (`can_represent` in `vaelsend-core`):
+
+- **Slack** (Block Kit): header text ≤150 chars (so a `card` title over
+  150 chars is not representable as Slack `card`), section text ≤3,000,
+  section field text ≤2,000 with ≤10 fields, ≤50 blocks per message.
+- **Discord**: `content` ≤2,000 chars (applies to `markdown`, message
+  `text`, and the generated legacy labelled text), ≤10 embeds with
+  title ≤256 / description ≤4,096 / ≤25 fields (`name` ≤256, `value`
+  ≤1,024) / footer ≤2,048 / author ≤256, and ≤6,000 total embed chars.
+- **Teams**: the legacy `MessageCard` reference publishes no per-field
+  character limits, so the variant bounds themselves are the binding
+  generated-payload limits there.
+
+Duplicate JSON object keys are rejected (`invalid_json`) at any depth —
+including inside `webhook.payload` and `message.blocks`/`embeds` —
+detected from the raw bytes before any JSON value parsing can overwrite
+an earlier value.
+
+| Driver kind | Preference order | Payload per format |
+|---|---|---|
+| `webhook` (generic) | `webhook` → `text` | `webhook.payload` verbatim; else legacy envelope `{"title","body","text","severity","tags"}` |
+| `slack` | `message` → `card` → `markdown` → `text` | `message`: native `{"text","blocks"}` object (not representable if it carries `embeds`); `card`: Block Kit header/section/facts blocks + text fallback; `markdown`: verbatim `text`; `text`: `"[SEVERITY] title\nbody\nTags: …"` |
+| `discord` | `message` → `card` → `markdown` → `text` | `message`: native `{"content","embeds"}` object (not representable if it carries `blocks`); `card`: one embed from the card (+ fact fields); `markdown`: verbatim `content`; `text`: labelled `content` + one embed |
+| `teams` | `card` → `markdown` → `text` | `card`: MessageCard from the card; `markdown`: verbatim section text (first line reused as summary); `text`: MessageCard from title/body. `message` is not supported (Teams' native shape is the card). |
+
+`html`, `email`, and `push` are claimed by **no** built-in driver. They
+validate strictly now so future email/push driver kinds can select them
+without a wire-format change; today, a request whose only content they
+are is rejected as incompatible (below) rather than converted.
+
+**Preflight:** format selection runs for the whole batch before any send.
+The first destination (in request order) that cannot represent any
+supplied format rejects the entire batch with `422
+incompatible_destination` and **zero** requests are made.
+
+Variants-only example (no `title`/`body`):
+
+```bash
+curl -s http://127.0.0.1:8080/v1/notifications \
+  -H 'content-type: application/json' \
+  -d '{"destinations":["local-slack","local-teams"],
+       "card":{"title":"Build 42","text":"Live.","facts":[{"name":"Region","value":"eu"}]},
+       "severity":"error"}'
+# slack selects "card" (Block Kit), teams selects "card" (MessageCard)
+```
+
+### Responses
+
+Completed batch — always `200`, even if every delivery failed:
+
+```json
+{"results":[
+  {"destination":"local-webhook","kind":"webhook","status":"accepted","selected_format":"webhook","http_status":200},
+  {"destination":"local-slow","kind":"webhook","status":"unknown","selected_format":"text","error_code":"timeout"}
+]}
+```
+
+- `status: "accepted"` — destination answered 2xx (`http_status` set).
+- `status: "rejected"` — destination answered non-2xx, redirects
+  included (`http_status` set; the downstream body is never echoed).
+- `status: "unknown"` — timeout (`error_code: "timeout"`) or transport
+  failure (`"transport"`): delivery may or may not have happened.
+  Exactly-once semantics are impossible here; see duplicate risk above.
+
+Validation/preflight failure — stable envelope, nothing is sent:
+
+```json
+{"error":{"code":"unknown_destination","message":"destinations contains a name that is not configured","field":"destinations","destination":"nope"}}
+```
+
+| `code` | HTTP | Meaning |
+|---|---|---|
+| `invalid_content_type` | 415 | `Content-Type` is not `application/json` |
+| `payload_too_large` | 413 | Body over 16 KiB (or the 1 MiB transport cap) |
+| `invalid_json` | 400 | Malformed JSON, non-object body, duplicate keys, trailing data |
+| `invalid_type` | 400 | A field has the wrong JSON type |
+| `unknown_field` | 400 | Unknown field (top level or inside a variant object); `field` names it |
+| `validation_failed` | 422 | Blank/oversized text, unpaired or missing content, bad severity/tags, explicit `null`, variant schema/limit violations; `field` names it |
+| `duplicate_destination` | 422 | Same destination name twice |
+| `unknown_destination` | 422 | Name not in the operator config; `destination` names it |
+| `incompatible_destination` | 422 | A destination cannot represent any supplied format (message lists supplied vs supported formats); `destination` names it |
+
+Error messages never contain configured URLs, header values, downstream
+bodies, or other secrets.
+
+## Configuration
+
+```bash
+vaelsend-server [--config PATH] [--bind 127.0.0.1:8080]
+```
+
+Resolution: `--config`, else `$VAELSEND_CONFIG`, else `./vaelsend.toml`
+if present, else `./config.example.toml`. `--bind` / `$VAELSEND_BIND`
+override the file `bind`. See [`config.example.toml`](config.example.toml)
+for the annotated shape:
+
+- `bind` — loopback `ip:port` only (default `127.0.0.1:8080`).
+- `[delivery]` — `timeout_ms` (100–30,000; default 3,000) per send,
+  `max_concurrency` (1–16; default 4) simultaneous sends per batch.
+- `[[destinations]]` — `name`, `kind`
+  (`webhook`/`generic`, `slack`, `teams`, `discord`), `url`, optional
+  `[destinations.headers]` static headers (≤8). Names are 1–64 chars of
+  lowercase letters, digits, `-`, `_`. Plain `http` URLs are allowed
+  only for loopback hosts; remote destinations must use `https` so
+  header tokens are never sent in cleartext by accident. URLs with
+  credentials or fragments are rejected. 1–256 destinations, unique names.
+
+Sends are bounded-concurrency but results always follow request order.
+
+## Architecture & layout
+
+| Path | What it is |
+|---|---|
+| `crates/vaelsend-core` | Transport-independent domain logic: strict parsing/validation, destination/delivery config validation, per-kind drivers with preference lists, preflight + bounded dispatch. No HTTP server code. |
+| `apps/vaelsend-server` | The `laravel-rust` application: routing, middleware, container-registered dispatcher, the `POST /v1/notifications` handler (raw-body strict parsing), TOML config loading, loopback binary, loopback integration tests, and runnable examples. The workspace takes **no direct `axum` dependency** — handlers are Laravel handlers; `laravel::axum` is only the framework's re-export used for serving and the raw request type. |
+| `config.example.toml` | Sample operator config with fake local fixture endpoints. |
+| `eng/` | Repository gates (see `eng/README.md`). |
+
+Alertmanager is a **separate future protocol**, not this API: an
+Alertmanager webhook receiver has its own payload/dedup semantics and
+will get its own adapter endpoint in a later slice, translated into
+variants at that boundary. Nothing about `/v1/notifications` should be
+assumed to be Alertmanager-compatible.
+
+## Roadmap
+
+Done in this slice: generic webhook (incl. verbatim `webhook.payload`),
+Slack, Microsoft Teams, Discord; typed variants `markdown`, `card`,
+`message` (+ validated `html`/`email`/`push` for future drivers);
+loopback-only server; preflight format selection.
+
+Planned channels (each a future driver kind selecting existing variants
+where honest): **email** (SMTP/SES — selects `email`/`html`), **push**
+(Web Push/APNs/FCM — selects `push`), **SMS**, **Telegram**, **Matrix**,
+**Mattermost / Rocket.Chat**, **Google Chat**, **ntfy / Gotify**,
+**PagerDuty / Opsgenie-style incident creation**, **syslog / MQTT**
+sinks. Also planned: caller authentication (the local-trust boundary
+above is a starting point, not the end state), and the separate
+Alertmanager adapter protocol.
+
+Not planned as silent conversions: a driver will only claim a format it
+can carry without loss (hence `html` stays unclaimed until an email
+driver exists).
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Tests run entirely on loopback (ephemeral ports): raw-TCP fixture
+receivers stand in for destinations and capture payloads; the real
+server is served on an ephemeral loopback port. No live providers, no
+secrets. See `AGENTS.md` for the invariants contributors must keep.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

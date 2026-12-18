@@ -1,0 +1,63 @@
+# VaelSend sample configuration — fake local endpoints only.
+#
+# Copy to vaelsend.toml for real use and replace every URL/header.
+# vaelsend.toml is git-ignored: configured URLs and static headers often
+# carry webhook tokens, so they must never be committed.
+#
+# Run the matching fake receivers first:
+#   cargo run -p vaelsend-server --example fixture_receiver
+# then start the server with this file:
+#   cargo run -p vaelsend-server -- --config config.example.toml
+
+# Loopback only. The server refuses any non-loopback bind address.
+bind = "127.0.0.1:8080"
+
+[delivery]
+# Per-send timeout and max simultaneous sends per batch.
+timeout_ms = 3000
+max_concurrency = 4
+
+# Preconfigured destinations. Callers name these in the request's
+# "destinations" list; callers can never supply URLs.
+#
+# Plain http is allowed only for loopback hosts (as here). Real remote
+# webhooks must use https URLs.
+
+[[destinations]]
+name = "local-webhook"
+kind = "webhook"
+url = "http://127.0.0.1:18081/ok"
+
+[destinations.headers]
+# Fake token for the local fixture receiver. Replace with a real secret
+# in your (git-ignored) vaelsend.toml; VaelSend never logs header values.
+Authorization = "Bearer fake-local-fixture-token"
+
+[[destinations]]
+name = "local-slack"
+kind = "slack"
+url = "http://127.0.0.1:18081/ok"
+
+[[destinations]]
+name = "local-teams"
+kind = "teams"
+url = "http://127.0.0.1:18081/ok"
+
+[[destinations]]
+name = "local-discord"
+kind = "discord"
+url = "http://127.0.0.1:18081/ok"
+
+# Always answers 500: demonstrates per-destination "rejected" results and
+# mixed batches (200 responses with some failures).
+[[destinations]]
+name = "local-broken"
+kind = "webhook"
+url = "http://127.0.0.1:18081/fail"
+
+# Answers after a long delay: demonstrates "unknown" (timeout) results
+# when delivery.timeout_ms is shorter than the delay.
+[[destinations]]
+name = "local-slow"
+kind = "webhook"
+url = "http://127.0.0.1:18081/slow"
