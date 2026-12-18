@@ -141,6 +141,8 @@ function staticChecks(): void {
 
   // --- Server image ---------------------------------------------------------
   check('server image: loopback bind 127.0.0.1:8080', dockerServer.includes('"--bind", "127.0.0.1:8080"'));
+  check('server image: libsqlite3-0 installed for ledger readiness', dockerServer.includes('libsqlite3-0'));
+  check('server image: build-time --help smoke (verified at 8affec6)', dockerServer.includes('--help'));
   check('server image: runs as uid 10001', dockerServer.includes('USER 10001:10001'));
   check('server image: /data owned 10001:10001 mode 0750 for first-start volume copy-up',
     dockerServer.includes('install -d -o vaelsend -g vaelsend -m 0750 /data'));
@@ -150,6 +152,8 @@ function staticChecks(): void {
   check('nginx: internal loopback listener 127.0.0.1:8082', nginx.includes('listen 127.0.0.1:8082;'));
   check('nginx: access logging off', nginx.includes('access_log off;'));
   check('nginx: no log_format (Authorization can never be logged)', !nginx.includes('log_format'));
+  check('nginx: CSP comment documents externalized bootstrap (9125ec9)',
+    nginx.includes('externalizes the SvelteKit bootstrap'));
   check('nginx: strict CSP, no inline/eval escape hatches',
     nginx.includes("default-src 'self'") && nginx.includes("object-src 'none'") && nginx.includes("frame-ancestors 'none'")
     && !nginx.includes('unsafe-inline') && !nginx.includes('unsafe-eval'));
@@ -205,6 +209,12 @@ function staticChecks(): void {
   check('docs: first-start volume write probe documented', readme.includes('test -w /data'));
   check('docs: compose file-secret uid/gid/mode caveat documented', readme.includes('uid/gid/mode'));
   check('docs: mount readability probes documented', readme.includes('test -r /run/secrets/vaelsend.toml'));
+  check('docs: applications-mode identities (preview-admin no-send + preview-sender synthetic-only)',
+    readme.includes('mode = "applications"') && readme.includes('[[auth.applications]]')
+    && readme.includes('preview-admin') && readme.includes('preview-sender')
+    && readme.includes('no `send` scope'));
+  check('docs: no legacy bearer-mode example remains', !readme.includes('mode = "bearer"'));
+  check('docs: CSP documents externalized bootstrap (9125ec9)', readme.includes('externalized bootstrap'));
 }
 
 function artifactChecks(withFixture: boolean): void {

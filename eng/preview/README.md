@@ -169,31 +169,58 @@ its contents; this plan names **properties**, never values:
   kind = "webhook"
   url = "http://127.0.0.1:18081/fail"
 
-  # Post-integration shape (commented here: the base schema denies
-  # unknown keys until the auth slice lands). Bearer auth via a
-  # startup-resolved token file — a path reference, never a value:
+  # Integrated applications-mode shape at 8affec6 (commented here: this
+  # branch's base predates it). Two dedicated review identities — path
+  # references only, never values. preview-admin is review-only:
+  # history+admin scopes, NO send scope, empty destination allowlist
+  # (cannot send, cannot replay). preview-sender is separate: send
+  # scope only, allowlist limited to the synthetic destinations above.
   # [auth]
-  # mode = "bearer"
-  # token_file = "vaelsend-secrets/auth-token"
+  # mode = "applications"
+  #
+  # [[auth.applications]]
+  # id = "preview-admin"
+  # role = "admin"
+  # scopes = ["history", "admin"]
+  # destinations = []
+  #
+  # [[auth.applications.credentials]]
+  # token_file = "vaelsend-secrets/preview-admin-token"
+  #
+  # [[auth.applications]]
+  # id = "preview-sender"
+  # role = "sender"
+  # scopes = ["send"]
+  # destinations = ["synthetic-ok", "synthetic-fail"]
+  #
+  # [[auth.applications.credentials]]
+  # token_file = "vaelsend-secrets/preview-sender-token"
   ```
 
-- server-side admin authentication enabled, resolving its token through
-  the operator's secret store (the deployer never receives the value;
-  verification borrows it from system-admin at check time only);
+- applications-mode auth (integrated schema) with exactly the two
+  dedicated review identities from the example — `preview-admin`
+  (role admin, `history`+`admin` scopes, **no `send` scope**, empty
+  destination allowlist: review/edit only, cannot send or replay) and
+  `preview-sender` (role sender, `send` scope only, allowlist limited
+  to the synthetic destinations above). Credentials resolve at startup
+  from files in the mounted secrets directory; the deployer never
+  receives a credential value (verification borrows the preview-admin
+  credential from system-admin at check time only);
 - any persistence/history path under `/data` (the named volume);
 - delivery bounds kept small (`timeout_ms`, `max_concurrency` within
   the server's own validated limits).
 
 **Referenced secret files live in a separate read-only directory.**
-TOML `*_file` references (`token_file` for `[auth] mode = "bearer"`,
-and any destination `url_file`/`header_files`) are resolved by the
+TOML `*_file` references (each application credential's `token_file`
+in applications mode, and any destination `url_file`/`header_files`)
+are resolved by the
 server once at startup, relative to the config directory, and are
 bounded regular UTF-8 files (≤ 4 KiB, one trailing LF/CRLF stripped).
 They are provisioned by system-admin in the directory named by
 `VAELSEND_SECRETS_DIR`, mounted read-only at
 `/run/secrets/vaelsend-secrets:ro` — separately from the TOML secret
 file at `/run/secrets/vaelsend.toml` — so a reference looks like
-`token_file = "vaelsend-secrets/auth-token"`. The TOML carries path
+`token_file = "vaelsend-secrets/preview-admin-token"`. The TOML carries path
 references only, never values; rotation is by server restart only
 (restarting `vaelsend-server` briefly withdraws its Traefik route —
 plan rotations as such). Attestation covers file names, sizes, and
@@ -289,12 +316,16 @@ only, never file contents): the config file exists at
 own right (see the uid/gid/mode caveat above); the secrets directory
 at `VAELSEND_SECRETS_DIR` exists, is mounted read-only, and each
 referenced token/key file is a regular file of at most 4 KiB readable
-by uid 10001; `[auth]` bearer auth is enabled server-side via its
-`token_file` reference; destinations are synthetic loopback only; and
-persistence is under `/data`. If any property cannot be attested, the
-deploy does not start. (A server that boots successfully with `[auth]`
-configured has already proven its token file resolved — the integrated
-server fails startup closed on an unreadable or invalid token file.)
+by uid 10001; `[auth]` applications mode is enabled server-side with
+exactly the two review identities above (`preview-admin`:
+history+admin scopes, no send, empty allowlist; `preview-sender`:
+send only, synthetic-only allowlist), attested by id/role/scopes/
+allowlist — never by credential value; destinations are synthetic
+loopback only; and persistence is under `/data`. If any property
+cannot be attested, the deploy does not start. (A server that boots
+successfully with `[auth]` configured has already proven its
+credential files resolved — the integrated server fails startup
+closed on an unreadable or invalid token file.)
 
 ## Deploy
 
@@ -321,12 +352,13 @@ investigate second**.
 | Probe | Expected |
 |---|---|
 | `GET https://$VAELSEND_PREVIEW_HOST/` | `200`, HTML shell of the static UI; certificate validates, SAN is the fleet wildcard |
-| Browser load of the UI | App boots with no CSP errors in console (a blocked inline bootstrap = stop; fix by CSP hash, never by widening to inline script) |
+| Browser load of the UI | App boots with no CSP errors in console (the build externalizes the SvelteKit bootstrap — strict VaelJS step since 9125ec9 — so `script-src 'self'` needs no inline allowance; any CSP error = stop, hash-only reviewed fix, never inline widening) |
 | `POST /v1/notifications` (any body) | Refused at proxy (`404`), nothing reaches Rust |
 | `GET /up`, `/health`, `/healthz` | `404` — Rust health is never proxied |
 | `GET /v1/admin/history` without `Authorization` | Proxy `401` with the generic JSON error; no upstream body |
-| `GET /v1/admin/history` with a bogus bearer token | Reaches Rust and is refused there (`401`/`403` server-side). A `200` here is a hard stop: server-side auth is missing |
-| `GET /v1/admin/history` with the operator token (system-admin channel) | `200` admin data — the only positive admin probe in this list |
+| `GET /v1/admin/history` with a bogus bearer token | Reaches Rust and is refused there with the uniform `401` (failed credential). A `200` here is a hard stop: server-side auth is missing |
+| `GET /v1/admin/history` with the preview-sender credential | Server `403` — sender actors are refused across the admin API (no admin role, no history scope), even though the proxy forwarded the header |
+| `GET /v1/admin/history` with the preview-admin credential (system-admin channel) | `200` admin data — the only positive admin probe in this list. A `503` here means no durable AdminStore is wired (fail-closed by design, see gaps): also a hard stop for this preview, not a pass |
 | `DELETE /v1/admin/providers/<id>`, `POST /v1/admin/providers` (no id) | `405` / `404` at proxy |
 | `/v1/admin/history/`, `//v1/admin/history`, spellings with encoded slashes or dot segments, uppercase variants | Never proxied admin data (proxy refusal or SPA shell) |
 | `GET /v1/notifications-ish`, `/api/…`, arbitrary `/v1/*` | Refused (`404`); the SPA shell is acceptable, upstream JSON is not |
@@ -437,18 +469,26 @@ volume**. In order:
 Nothing in this directory deploys until every item here is closed by
 the integrated build and re-verified with `preflight.vts`:
 
-1. **Admin API does not exist at the base commit.** `/v1/admin/*`
+1. **Admin API exists in the integrated build (8affec6), not at this
+   branch's base.** `/v1/admin/*`
    routes, the exact path/method matrix, and the `{id}` shape assumed
    above must be confirmed against the integrated implementation;
    `nginx.conf` and the validator's expected-route list are updated in
    the same change if the real shapes differ (including whether the
    session route is singular as written here).
-2. **Server-side authentication is not implemented yet.** The proxy
-   checks header presence only. The integrated server must reject
-   unauthenticated admin requests *itself* — including requests arriving
-   over loopback from the proxy — or this preview must not expose the
-   admin surface at all. The bogus-token and direct-loopback probes
-   above are the acceptance test.
+2. **Server-side authorization core exists at 8affec6; the store does
+   not.** Applications mode (roles, scopes, per-app destination
+   allowlists — including the `preview-admin` no-send separation and
+   the separate synthetic-only `preview-sender` above) and the admin
+   role/scope guards are implemented server-side in the integrated
+   build, and sender, legacy-bearer, and local-trust actors are
+   refused across the admin API. But production ships no `AdminStore`
+   implementation: with no durable ledger adapter wired, every admin
+   endpoint fails closed `503` after auth — never simulate data. This
+   preview therefore deploys only once the ledger adapter is wired and
+   persisted under `/data`; the bogus-token (`401`), sender-token
+   (`403`), and direct-loopback probes above remain the acceptance
+   tests that the proxy is not the only gate.
 3. **Persistence contract is unconfirmed.** The named volume is mounted
    at `/data`, but the exact store path/config key belongs to the
    ledger slice. The read-only secret mount also assumes admin PUTs
@@ -468,10 +508,14 @@ the integrated build and re-verified with `preflight.vts`:
    `nginx:1.28-alpine` tag must be proven to exist there. This change
    landed with static validation only — no Docker operations were run
    to resolve or verify them.
-5. **CSP vs. the real SvelteKit build is unverified.** The policy
-   forbids inline/eval script. If the integrated `ui/build` emits an
-   inline bootstrap, the fix is a reviewed CSP hash for that exact
-   script — never `unsafe-inline`.
+5. **CSP basis is the externalized bootstrap (9125ec9).** The UI build
+   externalizes the SvelteKit bootstrap script via a strict VaelJS
+   step (a failure fails the build), so the shipped `ui/build` boots
+   under `script-src 'self'` with no inline script — the policy in
+   `nginx.conf` needs no inline/eval allowance. The first-deploy
+   browser probe still gates: any CSP console error = stop; the only
+   permitted fix is a reviewed hash for that exact script, never
+   widening to inline allowances.
 6. **Shared-namespace Traefik discovery is proven only at first
    deploy.** Labels-on-the-owner is the documented workaround; if the
    edge probe shows no route, stop and review a file-provider fallback
