@@ -2060,9 +2060,9 @@ impl Ledger {
         now_ms: i64,
     ) -> LedgerResult<()> {
         let retry_policy = load_retry_policy(tx, &ctx.notification.id).await?;
-        // 429 is definitively retryable. Ambiguous 5xx reaches this path
-        // only under the explicit duplicate-risk opt-in; 501/505 stay
-        // terminal rejections either way.
+        // 429 is definitively retryable. Ambiguous 5xx (all of it,
+        // including 501/505) reaches this path only under the explicit
+        // duplicate-risk opt-in.
         let retryable = ctx.notification.mode == NotificationMode::Async
             && (ctx.outcome.rejection_is_retryable()
                 || (self.config.allow_ambiguous_5xx_retry && ctx.outcome.is_ambiguous_5xx()));
@@ -2252,10 +2252,7 @@ impl Ledger {
                 self.apply_unknown_tx(tx, &ctx, now_ms).await?;
             }
             AttemptOutcome::Rejected { http_status, .. }
-                if (500..600).contains(http_status)
-                    && *http_status != 501
-                    && *http_status != 505
-                    && !self.config.allow_ambiguous_5xx_retry =>
+                if (500..600).contains(http_status) && !self.config.allow_ambiguous_5xx_retry =>
             {
                 // Default duplicate-risk policy: a 5xx answer does not prove
                 // the destination skipped processing, so the delivery is
@@ -2399,6 +2396,82 @@ impl Ledger {
             .await
             .map_err(LedgerError::from_db)?;
         let result = load_attempt(&mut *tx, id).await;
+        let _ = tx.rollback_async().await;
+        result
+    }
+
+    /// Returns the stored admission outcome for a notification id,
+    /// when one exists. Deliveries are in planned order.
+    pub async fn get_outcome_by_id(&self, id: &str) -> LedgerResult<Option<AdmissionOutcome>> {
+        validate_record_id(id)?;
+        let mut session = self
+            .pool
+            .acquire_sqlite_async()
+            .await
+            .map_err(LedgerError::from_db)?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(LedgerError::from_db)?;
+        let found = load_notification(&mut *tx, id).await;
+        let result = match found {
+            Ok(notification) => Some(load_outcome_tx(&mut *tx, notification, false).await?),
+            Err(LedgerError::NotFound { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let _ = tx.rollback_async().await;
+        Ok(result)
+    }
+
+    /// Returns a consistent single-transaction snapshot of one
+    /// notification, its outcome (deliveries), and its attempts, when
+    /// the notification exists. Concurrent writers cannot tear the
+    /// snapshot (all reads share one immediate transaction).
+    pub async fn get_notification_snapshot(
+        &self,
+        id: &str,
+    ) -> LedgerResult<Option<(NotificationRecord, AdmissionOutcome, Vec<AttemptRecord>)>> {
+        validate_record_id(id)?;
+        let mut session = self
+            .pool
+            .acquire_sqlite_async()
+            .await
+            .map_err(LedgerError::from_db)?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(LedgerError::from_db)?;
+        let found = load_notification(&mut *tx, id).await;
+        let result = match found {
+            Ok(notification) => {
+                let outcome = load_outcome_tx(&mut *tx, notification.clone(), false).await?;
+                let attempts = load_attempts_for_notification(&mut *tx, id).await?;
+                Some((notification, outcome, attempts))
+            }
+            Err(LedgerError::NotFound { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let _ = tx.rollback_async().await;
+        Ok(result)
+    }
+
+    /// Returns one notification's attempts in start order (by start
+    /// time, then delivery, then lifetime attempt number).
+    pub async fn list_attempts_by_notification(
+        &self,
+        notification_id: &str,
+    ) -> LedgerResult<Vec<AttemptRecord>> {
+        validate_record_id(notification_id)?;
+        let mut session = self
+            .pool
+            .acquire_sqlite_async()
+            .await
+            .map_err(LedgerError::from_db)?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(LedgerError::from_db)?;
+        let result = load_attempts_for_notification(&mut *tx, notification_id).await;
         let _ = tx.rollback_async().await;
         result
     }

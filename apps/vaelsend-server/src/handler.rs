@@ -23,10 +23,13 @@ use laravel::axum::extract::Request as AxumRequest;
 use laravel::container::Inject;
 use laravel::prelude::*;
 use serde::Serialize;
-use vaelsend_core::{DestinationResult, Dispatcher, parse_notification};
+use vaelsend_core::{
+    DestinationResult, DispatchPlan, Dispatcher, Notification, parse_notification,
+};
 
 use crate::audit::{AuditEvent, AuditSinkHandle};
 use crate::auth::{Actor, AuthConfig, AuthenticationFailure, Scope};
+use crate::durable::DurableRuntimeHandle;
 
 /// Error envelope: `{"error": {"code", "message", "field"?, "destination"?}}`.
 #[derive(Debug, Serialize)]
@@ -54,7 +57,7 @@ fn status(code: u16) -> StatusCode {
     StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST)
 }
 
-fn error_response(
+pub(crate) fn error_response(
     http_status: u16,
     code: &'static str,
     message: &str,
@@ -78,7 +81,7 @@ fn error_response(
 /// The single uniform authentication-failure response: every failure
 /// mode (absent, wrong, malformed, or duplicate credentials) returns
 /// exactly this, so responses reveal nothing about which check failed.
-fn unauthorized_response() -> Response {
+pub(crate) fn unauthorized_response() -> Response {
     let mut response = error_response(401, "unauthorized", "unauthorized", None, None);
     response.headers_mut().insert(
         laravel::axum::http::header::WWW_AUTHENTICATE,
@@ -107,7 +110,7 @@ fn extract_bearer_token(value: &str) -> Option<&str> {
 /// authenticated actor that may not do what it asked (missing `send`
 /// scope, or a destination outside its allowlist): `403` with no
 /// challenge header — the credential was accepted, the action was not.
-fn forbidden_response() -> Response {
+pub(crate) fn forbidden_response() -> Response {
     error_response(403, "forbidden", "forbidden", None, None)
 }
 
@@ -138,7 +141,7 @@ fn presented_credential(headers: &laravel::axum::http::HeaderMap) -> PresentedCr
     }
 }
 
-fn is_json_content_type(value: Option<&str>) -> bool {
+pub(crate) fn is_json_content_type(value: Option<&str>) -> bool {
     let Some(value) = value else { return false };
     let essence = value.split(';').next().unwrap_or_default().trim();
     essence.eq_ignore_ascii_case("application/json")
@@ -203,6 +206,87 @@ fn authenticate_request(
     Ok(actor)
 }
 
+/// Captures every `Idempotency-Key` header value (validated only on
+/// the durable path; duplicates are rejected there).
+fn capture_idempotency_values(request: &AxumRequest) -> Vec<String> {
+    request
+        .headers()
+        .get_all("idempotency-key")
+        .iter()
+        .map(|value| value.to_str().map_or_default(ToOwned::to_owned))
+        .collect()
+}
+
+/// Reads the request body under the 1 MiB transport cap (the 16 KiB
+/// notification bound is enforced later by `parse_notification`).
+async fn read_request_body(request: AxumRequest) -> Result<Vec<u8>, Response> {
+    // 1 MiB transport cap; the 16 KiB notification bound is enforced by
+    // parse_notification with its own stable code.
+    match to_bytes(request.into_body(), 1024 * 1024).await {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        Err(error) if error.to_string().contains("length limit") => Err(error_response(
+            413,
+            "payload_too_large",
+            "request body exceeds the maximum size",
+            None,
+            None,
+        )),
+        Err(_) => Err(error_response(
+            400,
+            "invalid_json",
+            "request body is not valid JSON for a notification",
+            None,
+            None,
+        )),
+    }
+}
+
+/// Durable sync dispatch for one authenticated, preflighted request:
+/// transactional admission, then leased dispatch. Wire shape and
+/// destination order match the legacy path exactly.
+async fn durable_create_response(
+    runtime: std::sync::Arc<crate::durable::DurableRuntime>,
+    actor: &Actor,
+    notification: &Notification,
+    plan: &DispatchPlan,
+    content: &[u8],
+    idempotency_values: Vec<String>,
+) -> Response {
+    // Durable path: transactional admission + leased dispatch. The
+    // wire shape and destination order are identical to the legacy
+    // path below; admission/rate/circuit failures surface as their
+    // stable ledger codes (429 carries Retry-After).
+    if idempotency_values.len() > 1 {
+        return error_response(
+            400,
+            "invalid_idempotency_key",
+            "duplicate Idempotency-Key header",
+            Some("idempotency-key".to_owned()),
+            None,
+        );
+    }
+    let idempotency_key = idempotency_values.into_iter().next();
+    match runtime
+        .dispatch_sync(actor, notification, plan, content, idempotency_key)
+        .await
+    {
+        Ok(results) => {
+            let accepted = results
+                .iter()
+                .filter(|r| r.status == vaelsend_core::DeliveryStatus::Accepted)
+                .count();
+            tracing::info!(
+                destinations = results.len(),
+                accepted,
+                rejected = results.len() - accepted,
+                "notification batch completed"
+            );
+            (StatusCode::OK, Json(BatchBody { results })).into_response()
+        }
+        Err(error) => crate::durable::handlers::ledger_error_response(&error),
+    }
+}
+
 /// Validates and fans out one notification batch.
 ///
 /// When credentials are configured, this first requires exactly one
@@ -233,6 +317,7 @@ pub async fn create(
     dispatcher: Inject<Dispatcher>,
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
+    durable: Inject<DurableRuntimeHandle>,
     request: AxumRequest,
 ) -> Response {
     // Authentication gate, before anything else: no content-type check
@@ -261,28 +346,10 @@ pub async fn create(
             None,
         );
     }
-    // 1 MiB transport cap; the 16 KiB notification bound is enforced by
-    // parse_notification with its own stable code.
-    let content = match to_bytes(request.into_body(), 1024 * 1024).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.to_string().contains("length limit") => {
-            return error_response(
-                413,
-                "payload_too_large",
-                "request body exceeds the maximum size",
-                None,
-                None,
-            );
-        }
-        Err(_) => {
-            return error_response(
-                400,
-                "invalid_json",
-                "request body is not valid JSON for a notification",
-                None,
-                None,
-            );
-        }
+    let idempotency_values = capture_idempotency_values(&request);
+    let content = match read_request_body(request).await {
+        Ok(content) => content,
+        Err(response) => return response,
     };
     let configured = dispatcher.destination_names();
     let notification = match parse_notification(&content, &configured) {
@@ -330,6 +397,18 @@ pub async fn create(
             );
         }
     };
+
+    if let Some(runtime) = durable.runtime().cloned() {
+        return durable_create_response(
+            runtime,
+            &actor,
+            &notification,
+            &plan,
+            &content,
+            idempotency_values,
+        )
+        .await;
+    }
 
     let results = dispatcher.send_batch(&notification, &plan).await;
     let accepted = results

@@ -33,6 +33,7 @@ use crate::admin;
 use crate::admin_store::{AdminStore, AdminStoreHandle};
 use crate::audit::{AuditSink, AuditSinkHandle, TracingAuditSink};
 use crate::config_file::ServerConfig;
+use crate::durable::{DurableRuntime, DurableRuntimeHandle};
 use crate::handler;
 
 /// Builds the Laravel application for `config` with the default
@@ -57,7 +58,12 @@ pub fn build_application_with_audit(
     config: ServerConfig,
     audit_sink: Arc<dyn AuditSink>,
 ) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
-    build_application_inner(config, audit_sink, AdminStoreHandle::absent())
+    build_application_inner(
+        config,
+        audit_sink,
+        AdminStoreHandle::absent(),
+        DurableRuntimeHandle::absent(),
+    )
 }
 
 /// Builds the Laravel application for `config` with a wired
@@ -84,13 +90,52 @@ pub fn build_application_with_audit_and_admin_store(
     audit_sink: Arc<dyn AuditSink>,
     admin_store: AdminStoreHandle,
 ) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
-    build_application_inner(config, audit_sink, admin_store)
+    build_application_inner(
+        config,
+        audit_sink,
+        admin_store,
+        DurableRuntimeHandle::absent(),
+    )
+}
+
+/// Builds the Laravel application for `config` with the durable
+/// ledger runtime wired (or absent when `runtime` is `None`, preserving
+/// the legacy direct-dispatch behaviour exactly). See
+/// [`crate::durable`].
+pub fn build_application_with_durable(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+    runtime: Option<Arc<DurableRuntime>>,
+) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
+    build_application_inner(
+        config,
+        audit_sink,
+        AdminStoreHandle::absent(),
+        runtime.map_or_else(DurableRuntimeHandle::absent, DurableRuntimeHandle::present),
+    )
+}
+
+/// Builds the Laravel application for `config` with both the durable
+/// runtime and an [`AdminStore`](crate::admin_store::AdminStore) wired.
+pub fn build_application_with_durable_and_admin_store(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+    runtime: Option<Arc<DurableRuntime>>,
+    admin_store: AdminStoreHandle,
+) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
+    build_application_inner(
+        config,
+        audit_sink,
+        admin_store,
+        runtime.map_or_else(DurableRuntimeHandle::absent, DurableRuntimeHandle::present),
+    )
 }
 
 fn build_application_inner(
     config: ServerConfig,
     audit_sink: Arc<dyn AuditSink>,
     admin_store: AdminStoreHandle,
+    durable_runtime: DurableRuntimeHandle,
 ) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
     let bind = config.bind;
     let app_url = format!("http://{bind}");
@@ -123,11 +168,20 @@ fn build_application_inner(
             services.instance(auth);
             services.instance(audit_for_services);
             services.instance(admin_store);
+            services.instance(durable_runtime);
         })
         .with_routing(|routing, _config| {
             routing.health("/up");
             routing.routes(|route| {
                 route.post("/v1/notifications", handler::create);
+                route.post(
+                    "/v1/notifications/async",
+                    crate::durable::handlers::create_async,
+                );
+                route.get(
+                    "/v1/notifications/{id}",
+                    crate::durable::handlers::get_status,
+                );
                 route.get("/v1/admin/session", admin::session);
                 route.get("/v1/admin/history", admin::history);
                 route.get("/v1/admin/queue", admin::queue);
@@ -203,6 +257,37 @@ pub fn build_router_with_audit_and_admin_store(
 ) -> Result<AxumRouter, Box<dyn std::error::Error + Send + Sync>> {
     Ok(
         build_application_with_audit_and_admin_store(config, audit_sink, admin_store)?
+            .into_router(),
+    )
+}
+
+/// Builds the full HTTP router with the durable runtime wired. See
+/// [`build_application_with_durable`].
+///
+/// # Errors
+/// Returns an error when the application cannot be built.
+pub fn build_router_with_durable(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+    runtime: Option<Arc<DurableRuntime>>,
+) -> Result<AxumRouter, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(build_application_with_durable(config, audit_sink, runtime)?.into_router())
+}
+
+/// Builds the full HTTP router with both the durable runtime and an
+/// [`AdminStore`](crate::admin_store::AdminStore) wired. See
+/// [`build_application_with_durable_and_admin_store`].
+///
+/// # Errors
+/// Returns an error when the application cannot be built.
+pub fn build_router_with_durable_and_admin_store(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+    runtime: Option<Arc<DurableRuntime>>,
+    admin_store: AdminStoreHandle,
+) -> Result<AxumRouter, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(
+        build_application_with_durable_and_admin_store(config, audit_sink, runtime, admin_store)?
             .into_router(),
     )
 }

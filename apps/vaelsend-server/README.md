@@ -74,6 +74,18 @@ Secret files open non-blockingly on Unix (FIFO-safe) and VaelKeep
 mounted targets are containment-checked on the opened file (internal
 projected symlinks pass, escapes fail closed).
 
+With `[storage]` enabled, the same binary admits sync batches
+transactionally into the `vaelsend-ledger` SQLite store (optional
+`Idempotency-Key` header; `429` + `Retry-After` on rate budgets),
+schedules encrypted-at-rest jobs at `POST /v1/notifications/async`
+(named applications only), serves own-notification status/attempts at
+`GET /v1/notifications/{id}` (`history` scope), runs a background
+worker (startup lease recovery, bounded retries/failover under current
+permission/config revalidation), and persists auth audit events into
+the ledger. The shared `DurableRuntime` handle (container-registered)
+exposes the ledger for the later `AdminStore` adapter; no store is
+wired by the binary yet. See the root README's durable-storage section.
+
 Examples (all loopback, all safe to run):
 
 ```bash

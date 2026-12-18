@@ -11,12 +11,16 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use tracing_subscriber::EnvFilter;
-use vaelsend_server::{build_application, load_config};
+use vaelsend_server::{
+    AuditSinkHandle, build_application, build_application_with_durable, load_config, open_runtime,
+};
 
 const USAGE: &str = "usage: vaelsend-server [--config PATH] [--bind IP:PORT]
 
 Routes:
-  POST /v1/notifications   validate and fan out one notification batch
+  POST /v1/notifications        validate and fan out one notification batch
+  POST /v1/notifications/async  schedule an encrypted durable job ([storage])
+  GET  /v1/notifications/{id}   own-notification status + attempts ([storage])
   GET  /up                 health check
   /v1/admin/*              admin API (503 until a durable AdminStore
                            adapter is wired; see the library builders)
@@ -71,7 +75,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .unwrap_or_else(|_| EnvFilter::new("info,vaelsend_server=info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
-    let app = build_application(config)?;
+    // Durable path (opt-in via [storage]): open the ledger (with
+    // startup lease recovery), wire its audit sink, and spawn the
+    // background worker. Without [storage] the legacy path is unchanged.
+    let (app, worker_handle) = if config.storage.enabled {
+        let (runtime, audit_sink) = open_runtime(&config, AuditSinkHandle::tracing()).await?;
+        let worker_handle = runtime.spawn_worker();
+        let app = build_application_with_durable(config, audit_sink.as_arc(), Some(runtime))?;
+        (app, Some(worker_handle))
+    } else {
+        (build_application(config)?, None)
+    };
     app.boot()
         .await
         .map_err(|_| std::io::Error::other("laravel boot failed"))?;
@@ -88,6 +102,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
+    if let Some(worker_handle) = worker_handle {
+        worker_handle.abort();
+    }
     tracing::info!("vaelsend-server stopped");
     Ok(())
 }

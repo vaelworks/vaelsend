@@ -1814,3 +1814,46 @@ async fn metadata_retention_protects_idempotency_window() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn all_5xx_including_501_505_are_ambiguous_by_default() {
+    // Classification is uniform across the whole 5xx class.
+    for status in [500u16, 501, 502, 503, 505, 599] {
+        let outcome = AttemptOutcome::Rejected {
+            http_status: status,
+            retry_after_ms: None,
+        };
+        assert!(outcome.is_ambiguous_5xx(), "{status} must be ambiguous");
+        assert!(!outcome.rejection_is_retryable(), "{status}");
+    }
+
+    let clock = TestClock::new(1_700_000_000_000);
+    let ledger = clock.open_memory(clock.config()).await;
+    for status in [501u16, 505] {
+        let key = format!("amb-{status}");
+        let outcome = admit_one(&ledger, "app", &key, b"amb-501-505", "dest-a").await;
+        let rec = lease_and_record(
+            &ledger,
+            &outcome.deliveries[0].id,
+            "worker-1",
+            AttemptOutcome::Rejected {
+                http_status: status,
+                retry_after_ms: None,
+            },
+        )
+        .await;
+        assert_eq!(rec.delivery.status, DeliveryStatus::Unknown, "{status}");
+        assert_eq!(rec.delivery.last_http_status, Some(status), "{status}");
+        assert!(rec.failover_delivery_id.is_none(), "{status}");
+        let begin_err = ledger
+            .begin_attempt(&outcome.deliveries[0].id, "worker-1", None)
+            .await
+            .unwrap_err();
+        assert_eq!(begin_err.code(), "ambiguous_outcome", "{status}");
+        let replay_err = ledger
+            .manual_replay(&outcome.deliveries[0].id, "op:alice", "try again")
+            .await
+            .unwrap_err();
+        assert_eq!(replay_err.code(), "ambiguous_outcome", "{status}");
+    }
+}

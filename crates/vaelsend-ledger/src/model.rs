@@ -1169,18 +1169,17 @@ impl AttemptOutcome {
     }
 
     /// Returns whether this outcome is one of the ambiguous 5xx class:
-    /// a 5xx answer other than 501/505 (endpoint/protocol incapability,
-    /// which is a definitive refusal). The destination may have accepted
-    /// and processed the notification before failing, so by default the
-    /// ledger records these as `unknown` — never auto-retried, failed
-    /// over, or replayed — unless the operator configured the explicit
-    /// duplicate-risk opt-in (`LedgerConfig::allow_ambiguous_5xx_retry`).
+    /// *any* 5xx answer (including 501/505 — even an incapability answer
+    /// proves only that the destination responded, not that it skipped
+    /// processing). The destination may have accepted and processed the
+    /// notification before failing, so by default the ledger records
+    /// these as `unknown` — never auto-retried, failed over, or replayed
+    /// — unless the operator configured the explicit duplicate-risk
+    /// opt-in (`LedgerConfig::allow_ambiguous_5xx_retry`).
     #[must_use]
     pub fn is_ambiguous_5xx(&self) -> bool {
         match self {
-            Self::Rejected { http_status, .. } => {
-                (500..600).contains(http_status) && *http_status != 501 && *http_status != 505
-            }
+            Self::Rejected { http_status, .. } => (500..600).contains(http_status),
             _ => false,
         }
     }
