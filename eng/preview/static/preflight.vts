@@ -120,15 +120,24 @@ function staticChecks(): void {
   check('dockerfile: digest-arg base image', dockerfile.includes('FROM ${VAELSEND_STATIC_PROXY_IMAGE}'));
   check('dockerfile: runs as uid 101 (non-root)', dockerfile.includes('USER 101:101'));
   check('dockerfile: UI presence + nginx config verified at build',
-    dockerfile.includes('test -s /usr/share/nginx/html/index.html') && dockerfile.includes('nginx -t'));
+    dockerfile.includes('test -s /srv/vaelsend-static/index.html') && dockerfile.includes('nginx -t'));
+  check('dockerfile: dedicated webroot created owned 101 before COPY, shipped webroot unused',
+    dockerfile.includes('mkdir -p /srv/vaelsend-static')
+    && dockerfile.includes('chown 101:101 /srv/vaelsend-static')
+    && dockerfile.indexOf('mkdir -p /srv/vaelsend-static') < dockerfile.indexOf('COPY --chown=101:101 ui-build/ /srv/vaelsend-static/')
+    && !dockerfile.includes('/usr/share/nginx/html')
+    && !nginx.includes('/usr/share/nginx/html')
+    && nginx.includes('root /srv/vaelsend-static;'));
   check('dockerfile: assets + config copied owned by uid 101, config read-only',
-    dockerfile.includes('COPY --chown=101:101 ui-build/') && dockerfile.includes('--chmod=0440 nginx.conf'));
-  check('dockerfile: in-image modes normalized (dirs 0550, files 0440), symlinks rejected',
-    dockerfile.includes('chmod 0550') && dockerfile.includes('chmod 0440') && dockerfile.includes('-type l'));
+    dockerfile.includes('COPY --chown=101:101 ui-build/ /srv/vaelsend-static/') && dockerfile.includes('--chmod=0440 nginx.conf'));
+  check('dockerfile: in-image modes normalized (dirs 0550, files 0440), symlinks rejected, no -quit',
+    dockerfile.includes('chmod 0550') && dockerfile.includes('chmod 0440')
+    && dockerfile.includes('find /srv/vaelsend-static -type l')
+    && !dockerfile.includes('-quit'));
   check('dockerfile: readability proven as USER 101:101 for config and every asset',
     dockerfile.indexOf('USER 101:101') >= 0
     && dockerfile.indexOf('USER 101:101') < dockerfile.indexOf('test -r /etc/nginx/nginx.conf')
-    && dockerfile.includes('test -r "$f"'));
+    && dockerfile.includes('test -r "$f"') && dockerfile.includes('test -x "$d"'));
 
   // --- nginx: static only, refuse all API/health on the edge --------------------
   check('nginx: no upstream proxying anywhere', !nginx.includes('proxy_pass'));
@@ -169,8 +178,19 @@ function staticChecks(): void {
   check('docs: no env file, non-secret exported params', readme.includes('no env file'));
   check('docs: in-image permission normalization documented, no host chmod fix',
     readme.includes('0550') && readme.includes('0440'));
-  check('docs: pre-cutover isolated smoke for every hashed asset',
-    readme.includes('Pre-cutover isolated') && readme.includes('every hashed asset'));
+  check('docs: pre-cutover isolated smoke for every hashed asset, no published ports',
+    readme.includes('Pre-cutover isolated') && readme.includes('every hashed asset')
+    && readme.includes('--network none') && readme.includes('docker exec')
+    && readme.includes('http://127.0.0.1:8081')
+    && !readme.includes('-p 127.0.0.1:18081') && !readme.includes('docker rm -f'));
+  check('docs: smoke enforces nonempty enumeration, per-asset header and digest',
+    readme.includes('test -s "$ASSETS"')
+    && readme.includes('exactly one correct `Cache-Control` header per immutable asset')
+    && readme.includes('sha256sum'));
+  check('docs: order is build, then isolated smoke, then compose up',
+    readme.indexOf('sudo docker compose build') >= 0
+    && readme.indexOf('sudo docker compose build') < readme.indexOf('Pre-cutover isolated')
+    && readme.indexOf('Pre-cutover isolated') < readme.indexOf('sudo docker compose up -d'));
   check('docs: versioned secret-free context with pre-build gate',
     readme.includes('build-<reviewed-revision>') && readme.includes('find . -type f | sort'));
   check('docs: baseline verification documented', readme.includes('Baseline (before deploy)'));

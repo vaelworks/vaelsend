@@ -16,29 +16,37 @@
 # tree. Incident that proved this necessary: nested UI directories
 # arrived root:root 0750, the uid-101 workers could not traverse
 # them, the shell served, and every hashed asset below the nested
-# dirs failed (rolled back). COPY therefore lands everything owned
-# by 101:101, modes are forced to dirs 0550 / files 0440, symlinks
-# are rejected outright, and the final RUN — as USER 101:101 —
-# proves the config and every staged asset readable before this
-# image can serve traffic.
+# dirs failed (rolled back). The webroot is a dedicated directory
+# created empty and owned by 101:101 BEFORE the COPY — never the
+# distro-shipped webroot, which arrives root-owned and would fail
+# the ownership check and could be locked by mode normalization.
+# COPY therefore lands everything owned by 101:101, modes are
+# forced to dirs 0550 / files 0440, symlinks are rejected outright,
+# and the final RUN — as USER 101:101 — proves the config and every
+# staged asset readable before this image can serve traffic. All
+# checks use plain portable find/test primitives.
 
 ARG VAELSEND_STATIC_PROXY_IMAGE
 FROM ${VAELSEND_STATIC_PROXY_IMAGE}
 
 COPY --chown=101:101 --chmod=0440 nginx.conf /etc/nginx/nginx.conf
-COPY --chown=101:101 ui-build/ /usr/share/nginx/html/
-RUN test -s /usr/share/nginx/html/index.html && nginx -t
+RUN mkdir -p /srv/vaelsend-static \
+ && chown 101:101 /srv/vaelsend-static \
+ && chmod 0550 /srv/vaelsend-static
+COPY --chown=101:101 ui-build/ /srv/vaelsend-static/
+RUN test -s /srv/vaelsend-static/index.html && nginx -t
 
-RUN test -z "$(find /usr/share/nginx/html -type l -print -quit)" \
- && find /usr/share/nginx/html -type d -exec chmod 0550 {} + \
- && find /usr/share/nginx/html -type f -exec chmod 0440 {} + \
- && test -z "$(find /usr/share/nginx/html ! -user nginx -print -quit)"
+RUN test -z "$(find /srv/vaelsend-static -type l -print)" \
+ && find /srv/vaelsend-static -type d -exec chmod 0550 {} + \
+ && find /srv/vaelsend-static -type f -exec chmod 0440 {} + \
+ && test -z "$(find /srv/vaelsend-static ! -user nginx -print)"
 
 USER 101:101
 
 RUN test -r /etc/nginx/nginx.conf \
- && test -x /usr/share/nginx/html \
- && find /usr/share/nginx/html -type f -exec sh -c 'for f do test -r "$f" || exit 1; done' sh {} +
+ && test -x /srv/vaelsend-static \
+ && find /srv/vaelsend-static -type d -exec sh -c 'for d do test -x "$d" || exit 1; done' sh {} + \
+ && find /srv/vaelsend-static -type f -exec sh -c 'for f do test -r "$f" || exit 1; done' sh {} +
 
 ENTRYPOINT ["nginx", "-g", "daemon off;"]
 STOPSIGNAL SIGQUIT

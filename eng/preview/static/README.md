@@ -187,46 +187,109 @@ find . -type f | sort
 # ./.dockerignore, and ./ui-build/**. Anything else = stop, restage.
 
 sudo docker compose build
+```
+
+**Do not start the service yet.** Order is mandatory:
+build → isolated smoke → `compose up`, and the last step is
+forbidden until the smoke passes completely.
+
+### Pre-cutover isolated smoke (mandatory, after build, before up)
+
+The previous static deployment was rolled back: the root page
+served, but hashed assets failed — nested staging directories
+arrived root:root `0750`, which the uid-101 workers could not
+traverse, and the distro-shipped webroot is root-owned by default.
+Host permissions are never the fix (do not chmod host staging
+trees). The image instead creates a dedicated webroot
+(`/srv/vaelsend-static`, owned 101:101) before copying assets,
+normalizes modes in-image (dirs `0550`, files `0440`, symlinks
+rejected), and proves readability as uid 101 at build. Before any
+edge exposure, prove the built image alone serves every hashed asset
+in isolation — real nginx, `--network none`, **no published
+ports**, no Traefik labels, not on any proxy network. First confirm
+no stale smoke container with this exact name exists
+(`sudo docker ps -a --filter name=vaelsend-static-smoke` empty):
+
+```bash
+sudo docker run --rm -d --network none --name vaelsend-static-smoke \
+  vaelsend-static:preview
+for attempt in $(seq 1 30); do
+  sudo docker exec vaelsend-static-smoke wget -qO- \
+    http://127.0.0.1:8082/healthz >/dev/null 2>&1 && break
+  sleep 1
+done
+sudo docker exec vaelsend-static-smoke wget -qO- \
+  http://127.0.0.1:8082/healthz >/dev/null
+
+# Successful, nonempty enumeration; count must equal staged ui-build.
+ASSETS=$(mktemp)
+sudo docker exec vaelsend-static-smoke \
+  find /srv/vaelsend-static -type f | sort > "$ASSETS"
+test -s "$ASSETS"
+test "$(wc -l < "$ASSETS")" -gt 0
+test "$(wc -l < "$ASSETS")" = "$(find ui-build -type f | wc -l)"
+
+# Every asset: fetched successfully (status/body) via loopback; for
+# every immutable asset, exactly one correct `Cache-Control` header per immutable asset (asserted individually, never sampled).
+fail=0
+while IFS= read -r file; do
+  rel=${file#/srv/vaelsend-static}
+  if ! headers=$(sudo docker exec vaelsend-static-smoke \
+      wget -S -O- "http://127.0.0.1:8081$rel" 2>&1 >/dev/null); then
+    echo "FAIL $rel (request)"; fail=1; continue
+  fi
+  case "$rel" in
+    /_app/immutable/*)
+      count=$(printf '%s\n' "$headers" | grep -ci '^Cache-Control:')
+      value=$(printf '%s\n' "$headers" | grep -i '^Cache-Control:' \
+        | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r')
+      if [ "$count" != 1 ] \
+        || [ "$value" != "public, max-age=31536000, immutable" ]; then
+        echo "FAIL $rel Cache-Control count=$count value=$value"; fail=1
+      fi
+      ;;
+  esac
+done < "$ASSETS"
+
+# Digest: in-container file hashes must diff-clean against the
+# staged ui-build hashes (all assets, currently 32).
+EXPECTED=$(mktemp); ACTUAL=$(mktemp)
+(cd ui-build && find . -type f -exec sha256sum {} +) \
+  | sort -k2 > "$EXPECTED"
+sudo docker exec vaelsend-static-smoke sh -c \
+  'cd /srv/vaelsend-static && find . -type f -exec sha256sum {} +' \
+  | sort -k2 > "$ACTUAL"
+diff "$EXPECTED" "$ACTUAL" || fail=1
+
+# Stop ONLY this exact smoke container (--rm removes it on stop).
+# Never force-remove or prune other resources; if stop fails,
+# inspect this exact container manually and touch nothing else.
+sudo docker stop vaelsend-static-smoke || fail=1
+test "$fail" = 0
+```
+
+Approved alternative transport (system-admin only): enter the smoke
+container's network namespace from the host with `nsenter`
+(`sudo nsenter -t $(sudo docker inspect -f '{{.State.Pid}}' vaelsend-static-smoke) -n curl -fsS -D - -o /dev/null http://127.0.0.1:8081<asset>`)
+and apply the identical per-asset assertions. Never substitute a
+published port for this isolation.
+
+Gate: enumeration succeeded and is nonempty with a count matching
+staged `ui-build/`; **every** asset fetched successfully
+(status/body); every immutable asset carries exactly one correct
+`Cache-Control` header (`public, max-age=31536000, immutable` — no
+duplicate max-age); container digests diff-clean against staged
+hashes. Any failure means do not deploy; fix the image/context,
+never host permissions, and never force-clean other resources.
+
+### Step 3 — start via Compose (only after the smoke passes)
+
+```bash
 sudo docker compose up -d
 ```
 
 Re-running `up -d` unchanged is the no-op check: containers must
 report already running/healthy, not a second application.
-
-## Pre-cutover isolated smoke (mandatory)
-
-The previous static deployment was rolled back: the root page
-served, but hashed assets failed — nested staging directories
-arrived root:root `0750`, which the uid-101 workers could not
-traverse. Host permissions are never the fix (do not chmod host
-staging trees); the image now normalizes ownership/modes itself
-(dirs `0550`, files `0440`, symlinks rejected) and proves
-readability as uid 101 at build. Before any edge exposure, prove
-the built image alone serves every hashed asset in isolation —
-real nginx, loopback-only publish, no Traefik labels, not on any
-proxy network:
-
-```bash
-sudo docker run --rm -d --name vaelsend-static-smoke \
-  -p 127.0.0.1:18081:8081 vaelsend-static:preview
-ok=1
-for asset in $(sudo docker exec vaelsend-static-smoke \
-    find /usr/share/nginx/html/_app -type f \
-    | sed 's|/usr/share/nginx/html||'); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081$asset")
-  [ "$code" = 200 ] || { echo "FAIL $asset -> $code"; ok=0; }
-done
-curl -sI http://127.0.0.1:18081/<one-immutable-asset-path> | grep -i '^cache-control:'
-sudo docker rm -f vaelsend-static-smoke
-test "$ok" = 1
-```
-
-Gate: **every** hashed asset returns `200` from the isolated
-container before the edge is touched, and the spot-checked response
-carries exactly one Cache-Control line
-(`public, max-age=31536000, immutable`) — no duplicate max-age.
-Any failure means do not deploy; fix the image/context, never
-host permissions.
 
 ## Verification (isolated access)
 
