@@ -65,12 +65,19 @@ Key properties:
   is pinned to `mem_limit` so the budget cannot be borrowed from swap.
 - **Persistence is a named volume**: `vaelsend-preview-data` mounted at
   `/data`, fixed name, preserved across every rollback (see below).
+- **Secret files mount separately from the TOML**: a mandatory
+  operator-provisioned read-only directory (system-admin) holds the
+  token/key files the TOML references by path (`token_file`, plus any
+  `url_file`/`header_files` in the integrated schema), mounted at
+  `/run/secrets/vaelsend-secrets:ro` — a subdirectory of the config
+  directory, because references resolve relative to it at startup.
+  No real values ever appear in this repo (see the config contract).
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `compose.yaml` | The two-container stack (+ opt-in fixture profile), Traefik labels, caps, secret mount, named volume. |
+| `compose.yaml` | The two-container stack (+ opt-in fixture profile), Traefik labels, caps, TOML secret + read-only secrets-directory mounts, named volume. |
 | `Dockerfile.server` | Prebuilt `vaelsend-server` on digest-pinned `debian:trixie-slim`, uid 10001, loopback bind. |
 | `Dockerfile.proxy` | Static UI + `nginx.conf` on digest-pinned `nginx:1.28-alpine`, uid 101. |
 | `Dockerfile.fixture` | Prebuilt `fixture_receiver` for the `synthetic` profile, loopback bind only. |
@@ -161,6 +168,13 @@ its contents; this plan names **properties**, never values:
   name = "synthetic-fail"
   kind = "webhook"
   url = "http://127.0.0.1:18081/fail"
+
+  # Post-integration shape (commented here: the base schema denies
+  # unknown keys until the auth slice lands). Bearer auth via a
+  # startup-resolved token file — a path reference, never a value:
+  # [auth]
+  # mode = "bearer"
+  # token_file = "vaelsend-secrets/auth-token"
   ```
 
 - server-side admin authentication enabled, resolving its token through
@@ -169,6 +183,42 @@ its contents; this plan names **properties**, never values:
 - any persistence/history path under `/data` (the named volume);
 - delivery bounds kept small (`timeout_ms`, `max_concurrency` within
   the server's own validated limits).
+
+**Referenced secret files live in a separate read-only directory.**
+TOML `*_file` references (`token_file` for `[auth] mode = "bearer"`,
+and any destination `url_file`/`header_files`) are resolved by the
+server once at startup, relative to the config directory, and are
+bounded regular UTF-8 files (≤ 4 KiB, one trailing LF/CRLF stripped).
+They are provisioned by system-admin in the directory named by
+`VAELSEND_SECRETS_DIR`, mounted read-only at
+`/run/secrets/vaelsend-secrets:ro` — separately from the TOML secret
+file at `/run/secrets/vaelsend.toml` — so a reference looks like
+`token_file = "vaelsend-secrets/auth-token"`. The TOML carries path
+references only, never values; rotation is by server restart only
+(restarting `vaelsend-server` briefly withdraws its Traefik route —
+plan rotations as such). Attestation covers file names, sizes, and
+modes only, never contents.
+
+**Permission caveats (read mounts and the TOML secret).** Bind mounts
+preserve host ownership and permissions — there is no uid remapping —
+so container uid 10001 must be able to traverse the secrets directory
+and read each referenced file (host owner uid 10001, or group 10001
+with group-read). Likewise, local (non-Swarm) Compose file secrets
+may ignore the declared `uid`/`gid`/`mode` depending on Compose
+version, in which case host file permissions govern the
+`/run/secrets/vaelsend.toml` mount instead. Stage the TOML file
+readable by uid 10001 in its own right (host owner matching uid 10001
+with mode `0600`, or group 10001 with mode `0640`) and verify with the
+in-namespace probes below; never make a real token file world-readable
+to satisfy a mount — fix ownership instead.
+
+**First-start volume ownership.** Let Compose create
+`vaelsend-preview-data` on first `up`: Docker copy-up initializes a
+fresh named volume from the image `/data` ownership (10001:10001,
+mode `0750`) in `Dockerfile.server`. Do not pre-create the volume as
+root — a pre-existing root-owned volume masks that ownership and
+uid 10001 cannot write. The probes below catch this before any admin
+PUT is exercised.
 
 Real provider URLs, real tokens, and non-loopback destinations have no
 place in this preview at any point, including during admin PUT tests:
@@ -233,11 +283,18 @@ docker compose config
 # host equals the eng/vars-derived value.
 ```
 
-Also confirm, by attestation from system-admin (names and modes only,
-never file contents): the config file exists at `VAELSEND_CONFIG_FILE`,
-is readable only by the container uid, enables server-side admin auth,
-contains synthetic loopback destinations only, and persists under
-`/data`. If any property cannot be attested, the deploy does not start.
+Also confirm, by attestation from system-admin (names, sizes, and modes
+only, never file contents): the config file exists at
+`VAELSEND_CONFIG_FILE` and is readable by container uid 10001 in its
+own right (see the uid/gid/mode caveat above); the secrets directory
+at `VAELSEND_SECRETS_DIR` exists, is mounted read-only, and each
+referenced token/key file is a regular file of at most 4 KiB readable
+by uid 10001; `[auth]` bearer auth is enabled server-side via its
+`token_file` reference; destinations are synthetic loopback only; and
+persistence is under `/data`. If any property cannot be attested, the
+deploy does not start. (A server that boots successfully with `[auth]`
+configured has already proven its token file resolved — the integrated
+server fails startup closed on an unreadable or invalid token file.)
 
 ## Deploy
 
@@ -283,10 +340,34 @@ docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8082/healthz
 docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/up
 # 200 — Rust itself, reachable solely from inside the namespace.
 
+# First-start ownership/readability gates (metadata and exit codes only;
+# never cat a secret file to "check" it):
+docker compose exec vaelsend-server test -w /data && echo "volume writable by uid 10001"
+docker compose exec vaelsend-server test -r /run/secrets/vaelsend.toml && echo "toml readable"
+docker compose exec vaelsend-server test -r /run/secrets/vaelsend-secrets/<attested-file-name>
+# ^ repeat per attested referenced file (names only, from system-admin).
+docker compose exec vaelsend-server ls -l /run/secrets/vaelsend.toml /run/secrets/vaelsend-secrets
+# Names/sizes/modes only — this is the diagnostic if the uid/gid/mode
+# caveat above applies on this Compose version.
+
 docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/v1/admin/history
 # Refused by the SERVER (401/403) with no Authorization header sent:
 # proves server-side auth does not trust the loopback peer.
 ```
+
+If `test -w /data` fails — the signature of a volume pre-created as
+root instead of copy-up from the image — stop the stack, fix ownership
+once with the pinned runtime image, and re-probe before proceeding:
+
+```bash
+docker compose stop vaelsend-server vaelsend-proxy
+docker run --rm -v vaelsend-preview-data:/data --entrypoint chown \
+  "$VAELSEND_RUNTIME_IMAGE" 10001:10001 /data
+docker compose up -d
+```
+
+Never "fix" a mount by widening permissions to world-writable or
+world-readable; fix ownership to uid/gid 10001 instead.
 
 ### Off-namespace refusals
 
@@ -373,7 +454,14 @@ the integrated build and re-verified with `preflight.vts`:
    ledger slice. The read-only secret mount also assumes admin PUTs
    persist to the volume store, not by rewriting the TOML config; if
    the integrated build rewrites its config file, the mount must become
-   a writable, volume-backed config arrangement before deploy.
+   a writable, volume-backed config arrangement before deploy. The
+   secrets-directory scheme (`token_file = "vaelsend-secrets/<name>"`,
+   a config-relative subdirectory of the config directory) likewise
+   must be confirmed against the integrated resolver at first deploy —
+   successful startup with `[auth]` configured plus the `test -r`
+   probes are the proof; if the resolver rejects the subdirectory
+   component, adjust mount and reference together in the same change
+   before enabling auth.
 4. **No digests are committed.** `VAELSEND_RUNTIME_IMAGE` and
    `VAELSEND_PROXY_IMAGE` must be resolved to `@sha256:` digests on the
    VM at preflight and recorded in the deployment log; the exact

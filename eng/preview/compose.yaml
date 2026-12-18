@@ -15,6 +15,8 @@
 # Required operator environment (see .env.example; derive, never commit):
 #   VAELSEND_PREVIEW_HOST     vaelsend.<traefik domainApex> via eng/vars
 #   VAELSEND_CONFIG_FILE      path staged by system-admin (contents unread here)
+#   VAELSEND_SECRETS_DIR      read-only dir of token/key files referenced
+#                             from the TOML (separate from the TOML itself)
 #   VAELSEND_RUNTIME_IMAGE    debian:trixie-slim@sha256:<digest>
 #   VAELSEND_PROXY_IMAGE      nginx:1.28-alpine@sha256:<digest>
 
@@ -52,6 +54,14 @@ services:
       - /tmp:size=16m,mode=1777
     volumes:
       - vaelsend_data:/data
+      # Referenced secret files (auth token, any url/header files) live in
+      # this operator-provisioned directory, mounted read-only SEPARATELY
+      # from the TOML secret file below. It is a subdirectory of the
+      # config directory (/run/secrets) because the server resolves
+      # *_file references relative to the config directory, e.g.
+      # token_file = "vaelsend-secrets/auth-token". Provisioned by
+      # system-admin; this repo names only the directory path.
+      - "${VAELSEND_SECRETS_DIR:?provision-read-only-secrets-dir-by-path-only}:/run/secrets/vaelsend-secrets:ro"
     secrets:
       - source: vaelsend_config
         target: vaelsend.toml

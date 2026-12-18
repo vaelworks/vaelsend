@@ -103,6 +103,7 @@ function staticChecks(): void {
   const compose = texts.get('compose.yaml') ?? '';
   const nginx = texts.get('nginx.conf') ?? '';
   const dockerServer = texts.get('Dockerfile.server') ?? '';
+  const readme = texts.get('README.md') ?? '';
 
   // --- hygiene: loopback literals only, no floating tags, no escalation --
   for (const [name, text] of texts) {
@@ -123,6 +124,8 @@ function staticChecks(): void {
   check('compose: NO router tls label (wildcard inherited)', !compose.includes('routers.vaelsend-preview.tls'));
   check('compose: preview host required from env', compose.includes('${VAELSEND_PREVIEW_HOST:?'));
   check('compose: config file path required from env', compose.includes('${VAELSEND_CONFIG_FILE:?'));
+  check('compose: secrets directory required from env, read-only, config-dir subdirectory',
+    compose.includes('${VAELSEND_SECRETS_DIR:?') && occurrences(compose, '/run/secrets/vaelsend-secrets:ro') === 1);
   check('compose: runtime image digest required from env', compose.includes('${VAELSEND_RUNTIME_IMAGE:?'));
   check('compose: proxy image digest required from env', compose.includes('${VAELSEND_PROXY_IMAGE:?'));
   check('compose: named volume vaelsend-preview-data', compose.includes('name: vaelsend-preview-data'));
@@ -139,6 +142,8 @@ function staticChecks(): void {
   // --- Server image ---------------------------------------------------------
   check('server image: loopback bind 127.0.0.1:8080', dockerServer.includes('"--bind", "127.0.0.1:8080"'));
   check('server image: runs as uid 10001', dockerServer.includes('USER 10001:10001'));
+  check('server image: /data owned 10001:10001 mode 0750 for first-start volume copy-up',
+    dockerServer.includes('install -d -o vaelsend -g vaelsend -m 0750 /data'));
 
   // --- nginx: listeners, logging, CSP ---------------------------------------
   check('nginx: edge listener 8081', nginx.includes('listen 8081;'));
@@ -172,6 +177,15 @@ function staticChecks(): void {
   check('nginx: /up refused on edge listener', nginx.includes('location = /up { return 404; }'));
   check('nginx: /v1/notifications is never proxied', !nginx.includes('location = /v1/notifications'));
 
+  const regexLocationLines = nginx
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('location ~'));
+  check('nginx: regex locations with quantifier braces are quoted (parse-safe)',
+    regexLocationLines.filter((line) => line.includes('{0,')).every((line) => line.includes('~ "'))
+    && nginx.includes('location ~ "^/v1/admin/queue/')
+    && nginx.includes('location ~ "^/v1/admin/(providers|destinations|templates)/'));
+
   const proxyPassLines = nginx
     .split('\n')
     .map((line) => line.trim())
@@ -184,6 +198,13 @@ function staticChecks(): void {
   check('nginx: Authorization forwarded opaquely on every proxied location',
     occurrences(nginx, 'proxy_set_header Authorization $http_authorization;') === 10);
   check('nginx: no other upstream referenced', !/proxy_pass\s+https?:\/\/(?!127\.0\.0\.1:8080;)/.test(nginx));
+
+  // --- docs carry the operator caveats --------------------------------------
+  check('docs: secrets directory separate from TOML (path references only)',
+    readme.includes('VAELSEND_SECRETS_DIR') && readme.includes('/run/secrets/vaelsend-secrets'));
+  check('docs: first-start volume write probe documented', readme.includes('test -w /data'));
+  check('docs: compose file-secret uid/gid/mode caveat documented', readme.includes('uid/gid/mode'));
+  check('docs: mount readability probes documented', readme.includes('test -r /run/secrets/vaelsend.toml'));
 }
 
 function artifactChecks(withFixture: boolean): void {

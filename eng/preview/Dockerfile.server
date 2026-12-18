@@ -32,6 +32,11 @@ USER 10001:10001
 # Persistence (history/queue store when the integrated build lands)
 # lives under /data on the named volume. At the eb63223 base the binary
 # writes nothing there yet; the mount is reserved, not decorative.
+# First-start ownership: on first use Docker initializes a FRESH named
+# volume by copying this directory's ownership/mode (10001:10001, 0750)
+# — so let Compose create the volume on first `up`; a volume pre-created
+# as root would mask that ownership and uid 10001 could not write
+# (see README first-start probes and remediation).
 VOLUME ["/data"]
 
 ENTRYPOINT ["/usr/local/bin/vaelsend-server", "--config", "/run/secrets/vaelsend.toml", "--bind", "127.0.0.1:8080"]
