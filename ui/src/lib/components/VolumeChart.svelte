@@ -11,10 +11,30 @@
   let { points }: { points: VolumePoint[] } = $props();
 
   const SERIES = [
-    { key: "accepted", label: "Accepted", color: "var(--color-chart-2)" },
-    { key: "rejected", label: "Rejected", color: "var(--color-chart-1)" },
-    { key: "unknown", label: "Unknown", color: "var(--color-chart-3)" },
-    { key: "queued", label: "Queued", color: "var(--color-chart-5)" },
+    {
+      key: "accepted",
+      label: "Accepted",
+      color: "var(--color-chart-2)",
+      swatch: "bg-chart-2",
+    },
+    {
+      key: "rejected",
+      label: "Rejected",
+      color: "var(--color-chart-1)",
+      swatch: "bg-chart-1",
+    },
+    {
+      key: "unknown",
+      label: "Unknown",
+      color: "var(--color-chart-3)",
+      swatch: "bg-chart-3",
+    },
+    {
+      key: "queued",
+      label: "Queued",
+      color: "var(--color-chart-5)",
+      swatch: "bg-chart-5",
+    },
   ] as const;
 
   const W = 720;
@@ -39,7 +59,7 @@
   }
 </script>
 
-<div>
+<div class="volume-chart-scroll">
   <svg
     viewBox="0 0 {W} {H}"
     class="h-auto w-full"
@@ -60,7 +80,7 @@
         x={PAD.left - 6}
         y={PAD.top + plotH * (1 - fraction) + 3}
         text-anchor="end"
-        class="fill-[var(--vael-text-muted)] text-[10px]"
+        class="fill-[var(--vael-text-muted)]"
       >
         {tick}
       </text>
@@ -85,12 +105,12 @@
           {(cum[series.key] = base + v)}
         {/if}
       {/each}
-      {#if i % 3 === 0 || i === points.length - 1}
+      {#if i % 4 === 0 || i === points.length - 1}
         <text
           x={x + barW / 2}
           y={H - 8}
           text-anchor="middle"
-          class="fill-[var(--vael-text-muted)] text-[10px]"
+          class="fill-[var(--vael-text-muted)]"
         >
           {point.label}
         </text>
@@ -115,8 +135,7 @@
       <li class="flex items-center gap-1.5">
         <span
           aria-hidden="true"
-          class="inline-block size-2.5 rounded-[2px]"
-          style="background: {series.color}"
+          class="inline-block size-2.5 rounded-[2px] {series.swatch}"
         ></span>
         {series.label}
       </li>

@@ -11,7 +11,10 @@ pnpm install
 pnpm dev        # http://127.0.0.1:45831 (VaelSend owns this loopback port)
 pnpm check      # svelte-check + tsc --noEmit
 pnpm test       # vitest (zero-cyan guard + admin client contract)
-pnpm build      # static SPA into ui/build (fallback index.html)
+pnpm build      # static SPA into ui/build; also externalizes the SvelteKit
+                # bootstrap script (eng/externalize-bootstrap.mjs, run via
+                # vjs or node) so the build boots under a strict CSP with
+                # script-src 'self' and no inline script
 pnpm preview    # preview the production build on 127.0.0.1:45831
 ```
 

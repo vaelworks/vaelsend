@@ -150,10 +150,163 @@ const FIXTURE_TEMPLATES: Template[] = [
 ];
 
 function fixtureHistory(): HistoryItem[] {
-  const running = hoursAgo(1.5);
-  return [
+  // Representative simulated series: a deterministic PRNG plus a
+  // time-of-day volume curve (quiet overnight, morning ramp, midday
+  // peak, evening taper) so the 24-hour chart has a credible shape
+  // instead of isolated spikes on empty hours.
+  let state = 42;
+  const rand = (): number => {
+    state |= 0;
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const pick = <T>(arr: readonly T[]): T =>
+    arr[Math.floor(rand() * arr.length)] as T;
+
+  const DESTS = [
     {
-      id: "hist-9042",
+      name: "ops-alerts",
+      kind: "slack" as const,
+      formats: ["card", "message", "markdown", "text"],
+      titles: [
+        "Deploy finished — build is live",
+        "Disk above 85% on build host",
+        "Certificate expires in 7 days",
+        "Runner pool latency rising",
+        "Nightly job completed",
+        "Alert threshold reached: error rate",
+      ],
+    },
+    {
+      name: "eng-deploys",
+      kind: "teams" as const,
+      formats: ["card", "markdown", "text"],
+      titles: [
+        "Release tagged and deployed",
+        "CI gate failed on main",
+        "Preview environment ready",
+        "Feature flag enabled: billing-v2",
+        "Build queue cleared",
+        "Hotfix rolled out to production",
+      ],
+    },
+    {
+      name: "local-audit",
+      kind: "webhook" as const,
+      formats: ["webhook", "text"],
+      titles: [
+        "Nightly reconciliation complete",
+        "Backup verification passed",
+        "Audit export finished",
+        "Retention sweep completed",
+        "Daily digest generated",
+      ],
+    },
+  ];
+  const TAG_POOL = ["prod", "ci", "infra", "release", "audit", "tls", "backup"];
+
+  function httpWeight(hourOfDay: number): number {
+    if (hourOfDay >= 10 && hourOfDay <= 16) return 1.7;
+    if (hourOfDay >= 6 && hourOfDay <= 9) return 1.1;
+    if (hourOfDay >= 17 && hourOfDay <= 21) return 0.9;
+    if (hourOfDay >= 22 || hourOfDay <= 5) return 0.35;
+    return 0.7;
+  }
+
+  const generated: HistoryItem[] = [];
+  const now = Date.now();
+  for (let bucket = 0; bucket < 30; bucket += 1) {
+    const bucketStart = now - (2 + bucket) * 3_600_000;
+    const hourOfDay = new Date(bucketStart).getHours();
+    const count = Math.round(httpWeight(hourOfDay) * (0.9 + rand() * 0.9));
+    for (let n = 0; n < count; n += 1) {
+      const at = new Date(
+        bucketStart - Math.floor(rand() * 3_600_000),
+      ).toISOString();
+      const ageHours = (now - new Date(at).getTime()) / 3_600_000;
+      const dest = pick(DESTS);
+      const roll = rand();
+      let status: HistoryItem["status"] =
+        roll < 0.74
+          ? "accepted"
+          : roll < 0.88
+            ? "rejected"
+            : roll < 0.96
+              ? "unknown"
+              : "queued";
+      if (status === "queued" && ageHours > 2.5) status = "accepted";
+      const sevRoll = rand();
+      const severity: HistoryItem["severity"] =
+        sevRoll < 0.62
+          ? "info"
+          : sevRoll < 0.86
+            ? "warning"
+            : sevRoll < 0.97
+              ? "error"
+              : "critical";
+      const finalStatus =
+        severity === "critical" && status === "accepted" ? "rejected" : status;
+      const httpStatus =
+        finalStatus === "accepted"
+          ? pick([200, 200, 204])
+          : finalStatus === "rejected"
+            ? pick([500, 502, 503, 429])
+            : undefined;
+      const errorCode =
+        finalStatus === "rejected"
+          ? httpStatus === 429
+            ? "rate_limited"
+            : "downstream_5xx"
+          : finalStatus === "unknown"
+            ? pick(["timeout", "transport"])
+            : undefined;
+      const timelineEvent =
+        finalStatus === "queued"
+          ? "queued"
+          : finalStatus === "accepted"
+            ? "accepted"
+            : finalStatus === "rejected"
+              ? "rejected"
+              : "unknown";
+      generated.push({
+        id: "hist-pending",
+        created_at: at,
+        destination: dest.name,
+        destination_kind: dest.kind,
+        title: pick(dest.titles),
+        severity,
+        status: finalStatus,
+        selected_format: pick(dest.formats),
+        ...(httpStatus ? { http_status: httpStatus } : {}),
+        ...(errorCode ? { error_code: errorCode } : {}),
+        tags: [
+          ...new Set([
+            pick(TAG_POOL),
+            ...(rand() < 0.4 ? [pick(TAG_POOL)] : []),
+          ]),
+        ],
+        attempts: finalStatus === "queued" ? 0 : 1,
+        timeline:
+          finalStatus === "queued"
+            ? [{ at, event: "queued", detail: "Waiting for a delivery slot" }]
+            : timeline(
+                at,
+                timelineEvent,
+                finalStatus === "accepted"
+                  ? "Destination answered 2xx"
+                  : finalStatus === "rejected"
+                    ? "Destination answered non-2xx"
+                    : "Timed out waiting for the destination; delivery is uncertain",
+              ),
+      });
+    }
+  }
+
+  const pinned: HistoryItem[] = [
+    {
+      id: "hist-pending",
       created_at: minutesAgo(12),
       destination: "ops-alerts",
       destination_kind: "slack",
@@ -171,7 +324,7 @@ function fixtureHistory(): HistoryItem[] {
       ),
     },
     {
-      id: "hist-9041",
+      id: "hist-pending",
       created_at: minutesAgo(38),
       destination: "eng-deploys",
       destination_kind: "teams",
@@ -190,87 +343,8 @@ function fixtureHistory(): HistoryItem[] {
       ),
     },
     {
-      id: "hist-9040",
-      created_at: hoursAgo(2),
-      destination: "ops-alerts",
-      destination_kind: "slack",
-      title: "Disk above 85% on build host",
-      severity: "warning",
-      status: "unknown",
-      selected_format: "message",
-      error_code: "timeout",
-      tags: ["infra"],
-      attempts: 1,
-      timeline: timeline(
-        hoursAgo(2),
-        "unknown",
-        "Timed out waiting for the destination; delivery is uncertain",
-      ),
-    },
-    {
-      id: "hist-9039",
-      created_at: hoursAgo(5),
-      destination: "local-audit",
-      destination_kind: "webhook",
-      title: "Nightly reconciliation complete",
-      severity: "info",
-      status: "accepted",
-      selected_format: "webhook",
-      http_status: 200,
-      tags: ["audit"],
-      attempts: 1,
-      timeline: timeline(hoursAgo(5), "accepted", "Destination answered 2xx"),
-    },
-    {
-      id: "hist-9038",
-      created_at: hoursAgo(9),
-      destination: "eng-deploys",
-      destination_kind: "teams",
-      title: "Release 1.4.0 tagged",
-      severity: "info",
-      status: "accepted",
-      selected_format: "markdown",
-      http_status: 204,
-      tags: ["release"],
-      attempts: 1,
-      timeline: timeline(hoursAgo(9), "accepted", "Destination answered 2xx"),
-    },
-    {
-      id: "hist-9037",
-      created_at: hoursAgo(26),
-      destination: "ops-alerts",
-      destination_kind: "slack",
-      title: "Certificate expires in 7 days",
-      severity: "warning",
-      status: "accepted",
-      selected_format: "text",
-      http_status: 200,
-      tags: ["infra", "tls"],
-      attempts: 1,
-      timeline: timeline(hoursAgo(26), "accepted", "Destination answered 2xx"),
-    },
-    {
-      id: "hist-9036",
-      created_at: hoursAgo(31),
-      destination: "local-audit",
-      destination_kind: "webhook",
-      title: "Backup verification passed",
-      severity: "info",
-      status: "rejected",
-      selected_format: "text",
-      http_status: 502,
-      error_code: "downstream_5xx",
-      tags: ["backup"],
-      attempts: 1,
-      timeline: timeline(
-        hoursAgo(31),
-        "rejected",
-        "Destination answered non-2xx",
-      ),
-    },
-    {
-      id: "hist-9035",
-      created_at: running,
+      id: "hist-pending",
+      created_at: hoursAgo(1.5),
       destination: "eng-deploys",
       destination_kind: "teams",
       title: "Queue depth rising on workers",
@@ -280,10 +354,18 @@ function fixtureHistory(): HistoryItem[] {
       tags: ["infra"],
       attempts: 0,
       timeline: [
-        { at: running, event: "queued", detail: "Waiting for a delivery slot" },
+        {
+          at: hoursAgo(1.5),
+          event: "queued",
+          detail: "Waiting for a delivery slot",
+        },
       ],
     },
   ];
+
+  return [...pinned, ...generated]
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .map((item, i) => ({ ...item, id: `hist-${9100 - i}` }));
 }
 
 const FIXTURE_QUEUE: QueueItem[] = [

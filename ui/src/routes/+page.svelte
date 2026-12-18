@@ -276,7 +276,7 @@
     } catch (err) {
       loadError =
         err instanceof AdminApiError
-          ? `Could not load admin data: ${err.message} (${err.code}${err.status ? `, HTTP ${err.status}` : ""}). ${isSimulation ? "" : "No fixture data has been substituted."}`
+          ? `Could not load admin data: ${err.message} (${err.code}${err.status ? `, HTTP ${err.status}` : ""}). ${isSimulation ? "" : "No sample data has been substituted."}`
           : "Could not load admin data.";
     } finally {
       loading = false;
@@ -471,7 +471,7 @@
           <Tabs.Root bind:value={mode} aria-label="Data source">
             <Tabs.List class="w-full">
               <Tabs.Trigger value="simulation" class="flex-1">
-                Simulation fixtures
+                Simulation
               </Tabs.Trigger>
               <Tabs.Trigger value="live" class="flex-1">
                 Live API (/v1/admin)
@@ -484,9 +484,9 @@
               class="text-secondary-foreground rounded-md border border-[var(--vael-border-default)] bg-[var(--vael-bg-sunken)] px-3 py-2 text-sm"
               role="note"
             >
-              <strong class="font-semibold">Simulation:</strong> synthetic fixture
-              data only. Any token value signs you in; the role below is chosen locally.
-              Nothing here contacts a provider.
+              <strong class="font-semibold">Simulation:</strong> sample data only.
+              Any token signs you in; the role is chosen here. Nothing is sent to
+              a provider.
             </p>
             <div class="flex flex-col gap-1.5">
               <Label for="sim-role">Simulation role</Label>
@@ -527,7 +527,7 @@
               <strong class="font-semibold">Live:</strong> requests go to
               same-origin
               <code class="font-mono">/v1/admin</code>. If the API is
-              unreachable the sign-in fails — fixture data is never substituted
+              unreachable sign-in fails — sample data is never substituted
               automatically.
             </p>
           {/if}
@@ -578,10 +578,6 @@
           </form>
         </Card.Content>
       </Card.Root>
-      <p class="text-muted-foreground mt-4 text-center text-xs">
-        VaelSend binds loopback only. Do not expose this port beyond the local
-        machine.
-      </p>
     </div>
   </div>
 {:else}
@@ -722,7 +718,7 @@
               variant="outline"
               class="border-[var(--vael-status-warn)] bg-[var(--vael-status-warn-tint)] text-[var(--vael-status-warn-on-tint)]"
             >
-              Simulation fixtures
+              Simulation
             </Badge>
           {:else}
             <Badge variant="outline">Live · /v1/admin</Badge>
@@ -774,8 +770,7 @@
               </h2>
               <p class="text-muted-foreground text-sm">
                 {#if isSimulation}
-                  Simulated analytics — derived from fixture history, not a live
-                  server.
+                  Simulation — sample data only.
                 {:else}
                   Derived from <code class="font-mono">
                     GET /v1/admin/history
@@ -842,7 +837,7 @@
                   Stacked by outcome: accepted {totals.accepted} · rejected {totals.rejected}
                   · unknown {totals.unknown} · queued {totals.queued}
                   {#if isSimulation}
-                    · simulated{/if}
+                    · simulation{/if}
                 </Card.Description>
               </Card.Header>
               <Card.Content>
@@ -861,7 +856,7 @@
                   </Card.Description>
                 </Card.Header>
                 <Card.Content>
-                  <Table.Root>
+                  <Table.Root class="max-lg:min-w-[540px]">
                     <Table.Header>
                       <Table.Row>
                         <Table.Head>Destination</Table.Head>
@@ -916,8 +911,8 @@
                   </Card.Description>
                 </Card.Header>
                 <Card.Content>
-                  <div class="max-h-64 overflow-y-auto">
-                    <Table.Root>
+                  <div class="max-h-64 overflow-x-auto overflow-y-auto">
+                    <Table.Root class="max-lg:min-w-[560px]">
                       <Table.Header>
                         <Table.Row>
                           <Table.Head>Hour</Table.Head>
@@ -1036,7 +1031,7 @@
 
             <Card.Root>
               <Card.Content class="p-0">
-                <Table.Root>
+                <Table.Root class="min-w-[760px]">
                   <Table.Caption class="sr-only">
                     Delivery history, {filteredHistory.length} of {historyItems.length}
                     deliveries
@@ -1204,7 +1199,7 @@
             </div>
             <Card.Root>
               <Card.Content class="p-0">
-                <Table.Root>
+                <Table.Root class="min-w-[720px]">
                   <Table.Header>
                     <Table.Row>
                       <Table.Head>Enqueued</Table.Head>
@@ -1938,9 +1933,9 @@
       <footer
         class="text-muted-foreground border-t border-[var(--vael-border-subtle)] px-4 py-3 text-xs sm:px-6"
       >
-        VaelSend admin · loopback only · bearer kept in memory
-        {#if isSimulation}
-          · simulation fixtures (synthetic data){/if}
+        {isSimulation
+          ? "VaelSend admin · Simulation"
+          : "VaelSend admin · Live API"}
       </footer>
     </div>
   </div>

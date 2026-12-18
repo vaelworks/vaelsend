@@ -168,4 +168,50 @@
     left: 0.5rem;
     top: 0.5rem;
   }
+  /* SvelteKit body wrapper (app.html). A stylesheet rule, not a style
+     attribute, so it survives a CSP without inline style. */
+  .sveltekit-body {
+    display: contents;
+  }
+  /* SvelteKit's aria-live announcer. The runtime creates it with an
+     inline style attribute (stripped at build time by
+     eng/externalize-bootstrap.mjs); these are the same declarations,
+     kept here so it stays visually hidden under a strict CSP. */
+  #svelte-announcer {
+    position: absolute;
+    left: 0;
+    top: 0;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    overflow: hidden;
+    white-space: nowrap;
+    width: 1px;
+    height: 1px;
+  }
+  /* Table row dividers: hairlines, not ink rules. The table primitive
+     sets border width only, so the color defaults to currentColor
+     (near-black) unless pinned here. */
+  [data-slot="table-row"] {
+    border-color: var(--vael-border-subtle);
+  }
+  /* Volume chart: on narrow viewports the SVG keeps a legible minimum
+     width and scrolls horizontally; axis text is 12px at that scale
+     (>= 11px effective). Desktop keeps the fluid width. */
+  .volume-chart-scroll {
+    overflow-x: auto;
+  }
+  .volume-chart-scroll svg {
+    min-width: 660px;
+  }
+  .volume-chart-scroll text {
+    font-size: 12px;
+  }
+  @media (min-width: 768px) {
+    .volume-chart-scroll svg {
+      min-width: 0;
+    }
+    .volume-chart-scroll text {
+      font-size: 10px;
+    }
+  }
 }
