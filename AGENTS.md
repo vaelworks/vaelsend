@@ -19,8 +19,8 @@ configured — and get per-destination, per-format results.
     Laravel/Axum/HTTP-server types here.
   - `apps/vaelsend-server`: the `laravel-rust` application
     (`laravel-rust =0.4.0`, application + handler + TOML config with
-    optional bearer auth and startup-only secret-file resolution +
-    binary + loopback tests + examples). **No direct `axum` dependency**: the
+    optional bearer/applications auth, replaceable secret resolvers,
+    audit sink + binary + loopback tests + examples). **No direct `axum` dependency**: the
     server must stay a Laravel application, not a bare Axum server.
     Laravel's re-exported `laravel::axum` is for serving/raw request
     types only.
@@ -45,17 +45,30 @@ No test may contact a live provider or use a real credential.
 1. **Loopback only, always.** Server bind must validate as a loopback
    address at config load; never widen to `0.0.0.0`/`::`, and optional
    authentication never relaxes this; do not expose the port.
-   Authentication is opt-in: absent `[auth]` preserves the local-trust
-   model (any local process may post). With `[auth] mode = "bearer"` +
-   `token_file`, `POST /v1/notifications` is gated **before the body is
-   read** (the framework `LimitBody` stays `none()` so its routing-time
-   length check cannot preempt the gate with a `413`): absent, wrong,
-   malformed, or duplicate `Authorization` headers — constant-time
+   Authentication is opt-in in three modes: absent `[auth]` preserves
+   local trust; legacy `mode = "bearer"` is one startup token; and
+   `mode = "applications"` names application identities (1–64) with a
+   role (`sender`/`viewer`/`operator`/`admin`), effective scopes
+   (`send`/`history`/`admin`; explicit `scopes` apply exactly), a
+   required per-app destination allowlist (subset of configured
+   destinations, possibly empty), and 1–8 credentials each (overlapping
+   for rotation; no shared token values; optional `expires_at` and
+   `revoked`). Legacy bearer and local trust authenticate as
+   **sender-only actors — never history/admin, no accidental
+   administrator**; an `admin` role with restricted scopes likewise
+   does not pass scope guards (`Actor::require_scope`/`require_admin`
+   check scopes returned by `AuthConfig::authenticate_at`).
+   `POST /v1/notifications` is gated **before the body is read** (the
+   framework `LimitBody` stays `none()` so its routing-time length
+   check cannot preempt the gate with a `413`): absent, wrong,
+   malformed, duplicate, expired, or revoked credentials — constant-time
    compared — all get the uniform `401` `unauthorized` envelope plus
    `WWW-Authenticate: Bearer` and send nothing, oversized bodies
-   included. `GET /up` stays public. Any malformed `[auth]` (mode,
-   missing/unknown keys, unreadable/invalid token file) fails startup
-   closed.
+   included; an authenticated actor without `send` gets `403` at the
+   same pre-body point, and one naming a destination outside its
+   allowlist gets `403` after strict parsing, before preflight/dispatch
+   (roles never bypass allowlists). `GET /up` stays public. Any
+   malformed `[auth]` in either mode fails startup closed.
 2. **No caller URLs, no redirects, no retries.** Destinations come only
    from operator config; the delivery client uses redirect policy
    `none` and performs at most one request per destination per batch.
@@ -82,8 +95,12 @@ No test may contact a live provider or use a real credential.
    `code`/`http_status` table and the
    `{"error":{code,message,field?,destination?}}` envelope; a completed
    batch is always HTTP 200 with ordered
-   `accepted`/`rejected`/`unknown` results. Auth failures are the one
-   uniform extra row: `401 unauthorized` + `WWW-Authenticate: Bearer`.
+   `accepted`/`rejected`/`unknown` results. Auth rows: uniform
+   `401 unauthorized` + `WWW-Authenticate: Bearer` for every credential
+   failure (including expired/revoked; the audit event, not the wire,
+   records which), and uniform `403 forbidden` (no challenge) for
+   authenticated-but-not-authorized (missing `send` scope, or a
+   destination outside the actor's allowlist).
    Never echo configured URLs, header values, bearer tokens, downstream
    bodies, config-file contents (including TOML parse errors), or
    secret-file paths/contents in responses, logs, `Debug` output, or
@@ -92,21 +109,32 @@ No test may contact a live provider or use a real credential.
 6. **Bounded everything.** Request ≤16 KiB (1 MiB transport cap before
    that, enforced by the handler after the auth gate), destinations
    1–16, per-send timeout and concurrency from validated delivery
-   config, bounded headers per destination. Startup secret files
-   (`token_file`, `url_file`, `header_files`) are bounded, regular,
-   UTF-8 files ≤4 KiB, read once at startup relative to the config
-   directory, with exactly one trailing LF/CRLF stripped and any other
-   control characters rejected; resolved values are revalidated like
-   inline ones, header-name conflicts (inline vs file, or within either
-   source) are rejected case-insensitively, and `parse_config_str`
-   rejects file references outright. Rotation is by restart only.
+   config, bounded headers per destination, applications 1–64 with
+   1–8 credentials each. Startup secret references (`token_file`,
+   `url_file`, `header_files`) resolve once at startup through
+   `SecretReferenceResolver`: file-backed ones are bounded, regular,
+   UTF-8 files ≤4 KiB with exactly one trailing LF/CRLF stripped and
+   any other control characters rejected — plain paths relative to the
+   config directory, `vaelkeep:<name>` references under the
+   operator-projected `<config-dir>/vaelkeep/` mount (projected files
+   only; **invent no remote VaelKeep/provider API**). Resolver errors
+   are discarded by the config layer (static messages only), resolved
+   values are revalidated like inline ones, header-name conflicts
+   (inline vs file, or within either source) are rejected
+   case-insensitively, and `parse_config_str` rejects references
+   outright. Rotation/revocation is by restart only. Audit events
+   (`AuditEvent` via `AuditSink`, default tracing sink) are sanitized
+   by construction — ids, roles, scopes, failure categories, destination
+   names, expiries; never secrets, paths, URLs, or bodies; the ledger
+   integration point is `build_*_with_audit`, and no ledger is shipped.
 7. **Public repo hygiene.** Zero real hostnames, IPs (beyond loopback
    fixture literals), tokens, or home paths in source, tests, fixtures,
    or docs. The sample config uses fake loopback endpoints, a fake
    header token, and commented-out file-reference examples with
-   synthetic paths only; real config (`vaelsend.toml`) and real secret
-   files (e.g. under the git-ignored `secrets/`) must never be committed.
-   Tests use synthetic tokens in temporary directories only.
+   synthetic paths only (including a commented applications-mode example
+   and `vaelkeep:` mounted references); real config (`vaelsend.toml`) and
+   real secret files (e.g. under the git-ignored `secrets/`) must never
+   be committed. Tests use synthetic tokens in temporary directories only.
 8. **Docs ship with schema changes.** Any change to request fields,
    variant schemas/limits, preference lists, config keys (including
    `[auth]` and `*_file` references), or error codes updates the root

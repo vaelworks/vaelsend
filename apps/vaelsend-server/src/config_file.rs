@@ -2,178 +2,51 @@
 //!
 //! The file names a loopback `bind` address, delivery bounds, the
 //! preconfigured destinations callers may target by name, and an optional
-//! `[auth]` bearer gate. Parse and validation failures are startup errors
+//! `[auth]` table (legacy bearer or named applications; see
+//! [`crate::auth`]). Parse and validation failures are startup errors
 //! with static, secret-free messages: config file contents, file paths,
 //! URLs, and header values are never echoed (a TOML parse error could
 //! otherwise quote a token).
 //!
 //! Secret values may live in files instead of the TOML itself:
-//! `[auth] token_file`, a destination's `url_file`, and a destination's
+//! `[auth] token_file` (legacy mode), per-credential `token_file`
+//! (applications mode), a destination's `url_file`, and a destination's
 //! `header_files` (a map of header name to file path, next to the inline
-//! `headers` map). References are resolved at startup only, relative to
-//! the config file's directory (absolute paths are used as-is), and the
-//! resolved values are revalidated exactly like inline ones. Rotating a
-//! secret file therefore takes effect only after a restart, which loads
-//! a fresh snapshot. [`parse_config_str`] rejects file references
-//! outright because it has no config directory to resolve them against.
+//! `headers` map). References are resolved once at startup through a
+//! [`SecretReferenceResolver`](crate::secrets::SecretReferenceResolver)
+//! — by default [`CompositeSecretResolver`](crate::secrets::CompositeSecretResolver),
+//! which resolves plain paths relative to the config file's directory
+//! (absolute paths as-is) and `vaelkeep:<name>` references under the
+//! operator-projected `<config-dir>/vaelkeep/` mount — and the resolved
+//! values are revalidated exactly like inline ones. Rotating a secret
+//! file therefore takes effect only after a restart, which loads a
+//! fresh snapshot. [`parse_config_str`] rejects file references
+//! outright; [`parse_config_str_with_resolver`] resolves them through a
+//! caller-supplied resolver instead.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use serde::Deserialize;
 use vaelsend_core::{DeliveryConfig, DestinationConfig, validate_destinations};
 
+pub use crate::auth::Role;
+pub use crate::auth::Scope;
+use crate::auth::{ApplicationIdentity, StoredCredential, parse_expires_at};
+use crate::secrets::{CompositeSecretResolver, RejectingSecretResolver, SecretReferenceResolver};
+
 /// Default bind when neither file nor override names one (loopback).
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
-/// Maximum raw size, in bytes, of a startup secret file (`token_file`,
-/// `url_file`, or a `header_files` entry), before its trailing newline is
-/// stripped. Resolved values are additionally revalidated by their normal
-/// rules (for example a header value is at most 512 bytes).
-pub const MAX_SECRET_FILE_BYTES: u64 = 4096;
-
-/// Compares two byte strings without early exit: the loop always runs to
-/// the longer length and folds both the length difference and every byte
-/// difference into one accumulator, so the comparison does not
-/// short-circuit on the first mismatch. Used for the bearer token, where
-/// an early-exit compare would leak the matching prefix through timing.
-#[must_use]
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut accumulator = a.len() ^ b.len();
-    let longest = a.len().max(b.len());
-    for index in 0..longest {
-        let left = if index < a.len() { a[index] } else { 0 };
-        let right = if index < b.len() { b[index] } else { 0 };
-        accumulator |= usize::from(left ^ right);
-    }
-    accumulator == 0
-}
-
-/// A validated bearer token. The token is a secret: it is never logged,
-/// and its `Debug` output is redacted.
-#[derive(Clone)]
-pub struct BearerToken(String);
-
-impl BearerToken {
-    /// Builds a bearer token from an already-resolved (non-file) value,
-    /// validating it exactly like a token read from `token_file`: it must
-    /// be non-empty, bounded, and contain only visible ASCII other than
-    /// space (the characters legal inside an `Authorization: Bearer …`
-    /// header).
-    pub fn new(token: impl Into<String>) -> Result<Self, ConfigLoadError> {
-        let token = token.into();
-        let valid = !token.is_empty()
-            && (token.len() as u64) <= MAX_SECRET_FILE_BYTES
-            && token.bytes().all(|byte| (0x21..=0x7e).contains(&byte));
-        if !valid {
-            return Err(ConfigLoadError::new("auth bearer token is invalid"));
-        }
-        Ok(Self(token))
-    }
-
-    /// Returns the token value. Sensitive: never log, echo, or format this
-    /// into an error message.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Whether `presented` matches this token, compared in constant time
-    /// (see [`constant_time_eq`]).
-    #[must_use]
-    pub fn verify(&self, presented: &str) -> bool {
-        constant_time_eq(self.0.as_bytes(), presented.as_bytes())
-    }
-}
-
-impl fmt::Debug for BearerToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("BearerToken(REDACTED)")
-    }
-}
-
-impl PartialEq for BearerToken {
-    fn eq(&self, other: &Self) -> bool {
-        // Equality on tokens goes through the constant-time compare too,
-        // so no caller can accidentally use a short-circuiting comparison.
-        self.verify(other.as_str())
-    }
-}
-
-impl Eq for BearerToken {}
-
-/// Caller authentication for `POST /v1/notifications`.
-///
-/// Absent `[auth]` in the config file yields [`AuthConfig::local_trust`]:
-/// no credential is checked and any local process that can reach the
-/// loopback port may post (the historical local-trust boundary). When
-/// `[auth]` is present it must name exactly `mode = "bearer"` plus a
-/// `token_file`; anything else is a startup error and the server refuses
-/// to start rather than silently running unauthenticated.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AuthConfig {
-    token: Option<BearerToken>,
-}
-
-impl Default for AuthConfig {
-    fn default() -> Self {
-        Self::local_trust()
-    }
-}
-
-impl AuthConfig {
-    /// Authentication disabled: the local-trust model applies.
-    #[must_use]
-    pub const fn local_trust() -> Self {
-        Self { token: None }
-    }
-
-    /// Bearer-token authentication with an already-resolved token value
-    /// (for example one read from a `token_file` at startup, or a test
-    /// fixture). The token is validated like a file-backed one.
-    pub fn bearer(token: impl Into<String>) -> Result<Self, ConfigLoadError> {
-        Ok(Self {
-            token: Some(BearerToken::new(token)?),
-        })
-    }
-
-    /// Whether a bearer token is configured (and therefore required).
-    #[must_use]
-    pub const fn is_enabled(&self) -> bool {
-        self.token.is_some()
-    }
-
-    /// Whether a request presenting `presented` may proceed. Local trust
-    /// admits everything; bearer mode admits only an exact (constant-time
-    /// compared) token match. The HTTP handler extracts `presented` from
-    /// the `Authorization` header before calling this.
-    #[must_use]
-    pub fn authorizes(&self, presented: Option<&str>) -> bool {
-        match (&self.token, presented) {
-            (None, _) => true,
-            (Some(expected), Some(presented)) => expected.verify(presented),
-            (Some(_), None) => false,
-        }
-    }
-}
-
-impl fmt::Debug for AuthConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_enabled() {
-            f.debug_struct("AuthConfig")
-                .field("mode", &"bearer")
-                .field("token", &"<redacted>")
-                .finish()
-        } else {
-            f.debug_struct("AuthConfig")
-                .field("mode", &"local-trust")
-                .finish()
-        }
-    }
-}
+pub use crate::auth::{
+    Actor, AuthConfig, AuthenticationFailure, AuthorizationError, BearerToken,
+    DestinationAllowlist, constant_time_eq,
+};
+/// Maximum raw size, in bytes, of a startup secret file (see
+/// [`crate::secrets`]).
+pub use crate::secrets::MAX_SECRET_FILE_BYTES;
 
 /// A configuration loading failure, safe to print at startup. Messages
 /// are static: they never contain file paths or file contents.
@@ -183,7 +56,7 @@ pub struct ConfigLoadError {
 }
 
 impl ConfigLoadError {
-    fn new(message: &str) -> Self {
+    pub(crate) fn new(message: &str) -> Self {
         Self {
             message: message.to_owned(),
         }
@@ -276,6 +149,33 @@ struct RawAuth {
     mode: Option<String>,
     #[serde(default)]
     token_file: Option<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default)]
+    revoked: Option<bool>,
+    #[serde(default)]
+    applications: Option<Vec<RawApplication>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawApplication {
+    id: String,
+    role: String,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    destinations: Vec<String>,
+    credentials: Vec<RawCredential>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCredential {
+    token_file: String,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default)]
+    revoked: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -306,48 +206,81 @@ fn parse_bind(value: &str) -> Result<SocketAddr, ConfigLoadError> {
     Ok(addr)
 }
 
+fn read_config_text(path: &Path) -> Result<String, ConfigLoadError> {
+    std::fs::read_to_string(path).map_err(|_| ConfigLoadError::new("cannot read config file"))
+}
+
 /// Loads and validates configuration from a TOML file.
 ///
 /// `bind_override` (CLI `--bind` / `VAELSEND_BIND`) wins over the file
 /// value, which wins over [`DEFAULT_BIND`]. `bind` must be a loopback
 /// address; anything else is a startup error, with or without auth.
 ///
-/// File references (`token_file`, `url_file`, `header_files`) are read
-/// once, here at startup, relative to the config file's directory, and
-/// the resolved configuration is revalidated as a whole. Any malformed
-/// config — including an unreadable, oversized, or invalid secret file —
-/// is a startup error: the server fails closed instead of starting with
-/// a partially resolved configuration.
+/// File references (`token_file`, `url_file`, `header_files` entries)
+/// are resolved once, here at startup, through
+/// [`CompositeSecretResolver::for_config_dir`] — plain paths relative
+/// to the config file's directory, `vaelkeep:<name>` references under
+/// its `vaelkeep/` mount — and the resolved configuration is
+/// revalidated as a whole. Any malformed config, including an
+/// unresolvable or invalid secret, is a startup error: the server
+/// fails closed instead of starting with a partially resolved
+/// configuration.
 pub fn load_config(
     path: &Path,
     bind_override: Option<&str>,
 ) -> Result<ServerConfig, ConfigLoadError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|_| ConfigLoadError::new("cannot read config file"))?;
+    let text = read_config_text(path)?;
     let base_dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    parse_config_with_base(&text, bind_override, Some(base_dir))
+        .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
+    let resolver = CompositeSecretResolver::for_config_dir(base_dir);
+    parse_config_with_resolver(&text, bind_override, &resolver)
+}
+
+/// Loads configuration from a TOML file, resolving secret references
+/// through a caller-supplied [`SecretReferenceResolver`] instead of
+/// the default filesystem resolvers. This is the replacement point for
+/// embedders whose secrets come from somewhere other than local files
+/// (the resolver contract in [`crate::secrets`] keeps it fail-closed
+/// and secret-free); `load_config` is this function with the default
+/// composite resolver.
+pub fn load_config_with_resolver(
+    path: &Path,
+    bind_override: Option<&str>,
+    resolver: &dyn SecretReferenceResolver,
+) -> Result<ServerConfig, ConfigLoadError> {
+    let text = read_config_text(path)?;
+    parse_config_with_resolver(&text, bind_override, resolver)
 }
 
 /// Parses and validates configuration from TOML text.
 ///
-/// Because there is no config file (and therefore no config directory),
-/// any file reference — `token_file`, `url_file`, or a `header_files`
-/// entry — is rejected as a startup error rather than resolved against
-/// the process working directory.
+/// Because there is no resolver (and no config directory), any file
+/// reference — `token_file`, `url_file`, or a `header_files` entry —
+/// is rejected as a startup error rather than resolved against the
+/// process working directory.
 pub fn parse_config_str(
     text: &str,
     bind_override: Option<&str>,
 ) -> Result<ServerConfig, ConfigLoadError> {
-    parse_config_with_base(text, bind_override, None)
+    parse_config_with_resolver(text, bind_override, &RejectingSecretResolver)
 }
 
-fn parse_config_with_base(
+/// Parses configuration from TOML text, resolving secret references
+/// through a caller-supplied [`SecretReferenceResolver`].
+pub fn parse_config_str_with_resolver(
     text: &str,
     bind_override: Option<&str>,
-    base_dir: Option<&Path>,
+    resolver: &dyn SecretReferenceResolver,
+) -> Result<ServerConfig, ConfigLoadError> {
+    parse_config_with_resolver(text, bind_override, resolver)
+}
+
+fn parse_config_with_resolver(
+    text: &str,
+    bind_override: Option<&str>,
+    resolver: &dyn SecretReferenceResolver,
 ) -> Result<ServerConfig, ConfigLoadError> {
     let raw: RawFileConfig =
         toml::from_str(text).map_err(|_| ConfigLoadError::new("config file is not valid TOML"))?;
@@ -363,12 +296,13 @@ fn parse_config_with_base(
         raw.delivery.max_concurrency.unwrap_or(4),
     )
     .map_err(|e| ConfigLoadError::new(&e.to_string()))?;
-    let auth = resolve_auth(raw.auth, base_dir)?;
     let mut destinations = Vec::with_capacity(raw.destinations.len());
     for destination in raw.destinations {
-        destinations.push(resolve_destination(destination, base_dir)?);
+        destinations.push(resolve_destination(destination, resolver)?);
     }
     validate_destinations(&destinations).map_err(|e| ConfigLoadError::new(&e.to_string()))?;
+    let configured: HashSet<&str> = destinations.iter().map(DestinationConfig::name).collect();
+    let auth = resolve_auth(raw.auth, resolver, &configured)?;
     Ok(ServerConfig {
         bind,
         delivery,
@@ -377,35 +311,159 @@ fn parse_config_with_base(
     })
 }
 
+/// Resolves one reference, discarding the resolver's error entirely:
+/// the startup error names only the static `label`, never the
+/// reference, a path, or any contents.
+fn resolve_reference(
+    resolver: &dyn SecretReferenceResolver,
+    reference: &str,
+    label: &str,
+) -> Result<String, ConfigLoadError> {
+    resolver
+        .resolve_secret(reference)
+        .map_err(|_| ConfigLoadError::new(&format!("{label} cannot be resolved")))
+}
+
+fn parse_optional_expires(
+    value: Option<String>,
+) -> Result<Option<std::time::SystemTime>, ConfigLoadError> {
+    match value {
+        Some(value) => Ok(Some(parse_expires_at(&value)?)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_scopes(values: Option<Vec<String>>, role: Role) -> Result<Vec<Scope>, ConfigLoadError> {
+    let Some(values) = values else {
+        return Ok(role.scopes().to_vec());
+    };
+    let mut seen: HashSet<Scope> = HashSet::new();
+    let mut scopes = Vec::with_capacity(values.len());
+    for value in &values {
+        let scope = Scope::parse(value)
+            .ok_or_else(|| ConfigLoadError::new("application scopes are invalid"))?;
+        if !seen.insert(scope) {
+            return Err(ConfigLoadError::new(
+                "application scopes must not contain duplicates",
+            ));
+        }
+        scopes.push(scope);
+    }
+    Ok(scopes)
+}
+
+fn resolve_allowlist(
+    destinations: &[String],
+    configured: &HashSet<&str>,
+) -> Result<(), ConfigLoadError> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for destination in destinations {
+        if !seen.insert(destination.as_str()) || !configured.contains(destination.as_str()) {
+            return Err(ConfigLoadError::new(
+                "application destinations must be distinct configured destination names",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_auth(
     raw_auth: Option<RawAuth>,
-    base_dir: Option<&Path>,
+    resolver: &dyn SecretReferenceResolver,
+    configured: &HashSet<&str>,
 ) -> Result<AuthConfig, ConfigLoadError> {
-    let Some(RawAuth { mode, token_file }) = raw_auth else {
+    let Some(raw) = raw_auth else {
         return Ok(AuthConfig::local_trust());
     };
-    if mode.as_deref() != Some("bearer") {
-        return Err(ConfigLoadError::new(
-            "auth mode must be \"bearer\" when [auth] is configured",
-        ));
+    let RawAuth {
+        mode,
+        token_file,
+        expires_at,
+        revoked,
+        applications,
+    } = raw;
+    match mode.as_deref() {
+        Some("bearer") => {
+            if applications.is_some() {
+                return Err(ConfigLoadError::new(
+                    "auth applications is only valid when mode is \"applications\"",
+                ));
+            }
+            let Some(reference) = token_file else {
+                return Err(ConfigLoadError::new(
+                    "auth token_file is required in bearer mode",
+                ));
+            };
+            let expires_at = parse_optional_expires(expires_at)?;
+            let token = resolve_reference(resolver, &reference, "auth token file")?;
+            Ok(AuthConfig::from_legacy_credential(StoredCredential::new(
+                token,
+                expires_at,
+                revoked.unwrap_or(false),
+            )?))
+        }
+        Some("applications") => {
+            if token_file.is_some() || expires_at.is_some() || revoked.is_some() {
+                return Err(ConfigLoadError::new(
+                    "auth token_file, expires_at, and revoked are only valid in bearer mode",
+                ));
+            }
+            let Some(raw_applications) = applications else {
+                return Err(ConfigLoadError::new(
+                    "auth applications is required in applications mode",
+                ));
+            };
+            let mut identities = Vec::with_capacity(raw_applications.len());
+            for raw_application in raw_applications {
+                let RawApplication {
+                    id,
+                    role: role_value,
+                    scopes: scope_values,
+                    destinations,
+                    credentials,
+                } = raw_application;
+                let role = Role::parse(&role_value)
+                    .ok_or_else(|| ConfigLoadError::new("application role is invalid"))?;
+                let scopes = resolve_scopes(scope_values, role)?;
+                resolve_allowlist(&destinations, configured)?;
+                let mut stored = Vec::with_capacity(credentials.len());
+                for raw_credential in credentials {
+                    let RawCredential {
+                        token_file,
+                        expires_at,
+                        revoked,
+                    } = raw_credential;
+                    let expires_at = parse_optional_expires(expires_at)?;
+                    let token = resolve_reference(
+                        resolver,
+                        &token_file,
+                        "application credential token file",
+                    )?;
+                    stored.push(StoredCredential::new(
+                        token,
+                        expires_at,
+                        revoked.unwrap_or(false),
+                    )?);
+                }
+                identities.push(ApplicationIdentity::new(
+                    id,
+                    role,
+                    scopes,
+                    destinations,
+                    stored,
+                )?);
+            }
+            AuthConfig::from_applications(identities)
+        }
+        _ => Err(ConfigLoadError::new(
+            "auth mode must be \"bearer\" or \"applications\" when [auth] is configured",
+        )),
     }
-    let Some(reference) = token_file else {
-        return Err(ConfigLoadError::new(
-            "auth token_file is required when [auth] is configured",
-        ));
-    };
-    let Some(base_dir) = base_dir else {
-        return Err(ConfigLoadError::new(
-            "auth token_file requires a config file (it cannot be resolved from a config string)",
-        ));
-    };
-    let token = read_secret_file(base_dir, &reference, "auth token file")?;
-    AuthConfig::bearer(token)
 }
 
 fn resolve_destination(
     raw: RawDestination,
-    base_dir: Option<&Path>,
+    resolver: &dyn SecretReferenceResolver,
 ) -> Result<DestinationConfig, ConfigLoadError> {
     let RawDestination {
         name,
@@ -431,14 +489,7 @@ fn resolve_destination(
 
     let resolved_url = match (url, url_file) {
         (Some(url), None) => url,
-        (None, Some(reference)) => {
-            let Some(base_dir) = base_dir else {
-                return Err(ConfigLoadError::new(
-                    "destination url_file requires a config file (it cannot be resolved from a config string)",
-                ));
-            };
-            read_secret_file(base_dir, &reference, "destination url file")?
-        }
+        (None, Some(reference)) => resolve_reference(resolver, &reference, "destination url file")?,
         (Some(_), Some(_)) => {
             return Err(ConfigLoadError::new(
                 "destination must define exactly one of url or url_file, not both",
@@ -453,12 +504,7 @@ fn resolve_destination(
 
     let mut resolved_headers = headers;
     for (header_name, reference) in header_files {
-        let Some(base_dir) = base_dir else {
-            return Err(ConfigLoadError::new(
-                "destination header_files require a config file (they cannot be resolved from a config string)",
-            ));
-        };
-        let value = read_secret_file(base_dir, &reference, "destination header file")?;
+        let value = resolve_reference(resolver, &reference, "destination header file")?;
         resolved_headers.insert(header_name, value);
     }
 
@@ -468,57 +514,6 @@ fn resolve_destination(
     // to file-sourced values exactly as to inline ones.
     DestinationConfig::new(&name, &kind, &resolved_url, resolved_headers)
         .map_err(|e| ConfigLoadError::new(&e.to_string()))
-}
-
-/// Reads one startup secret file: a bounded, regular, UTF-8 file whose
-/// contents have exactly one trailing LF or CRLF stripped (editors add
-/// one; a second one is a control character in the value and rejected,
-/// as are tabs and any other control characters anywhere in the value).
-///
-/// `reference` is resolved against `base_dir` (the config file's
-/// directory); an absolute reference is used as-is. Every failure is a
-/// static error naming only `label` (a fixed internal string): the path
-/// and the file contents never appear in the message.
-fn read_secret_file(
-    base_dir: &Path,
-    reference: &str,
-    label: &str,
-) -> Result<String, ConfigLoadError> {
-    let invalid = |reason: &str| ConfigLoadError::new(&format!("{label} {reason}"));
-    if reference.is_empty() || reference.chars().any(char::is_control) {
-        return Err(invalid("reference is invalid"));
-    }
-    let path = base_dir.join(reference);
-    let file = std::fs::File::open(&path).map_err(|_| invalid("cannot be read"))?;
-    let metadata = file.metadata().map_err(|_| invalid("cannot be read"))?;
-    if !metadata.is_file() {
-        return Err(invalid("is not a regular file"));
-    }
-    if metadata.len() > MAX_SECRET_FILE_BYTES {
-        return Err(invalid("exceeds the maximum size"));
-    }
-    // Read at most one byte past the bound so a file that grows between
-    // the metadata check and the read is still rejected, never loaded
-    // unbounded.
-    let mut bytes = Vec::new();
-    file.take(MAX_SECRET_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| invalid("cannot be read"))?;
-    if bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
-        return Err(invalid("exceeds the maximum size"));
-    }
-    let text = String::from_utf8(bytes).map_err(|_| invalid("is not valid UTF-8"))?;
-    let value = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(&text);
-    if value.is_empty() {
-        return Err(invalid("is empty"));
-    }
-    if value.chars().any(char::is_control) || value.contains('\u{feff}') {
-        return Err(invalid("contains invalid characters"));
-    }
-    Ok(value.to_owned())
 }
 
 /// Whether `ip` is loopback (re-exported convenience for callers holding
@@ -837,6 +832,386 @@ Authorization = "synthetic-header-path.txt"
             );
             assert_no_leak(&format!("{e:?}"), &["synthetic-token"]);
         }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn applications_mode_loads_named_identities() {
+        let dir = temp_dir("applications-valid");
+        for (file, value) in [
+            ("ci-current.txt", "token-ci-current"),
+            ("ci-next.txt", "token-ci-next"),
+            ("viewer.txt", "token-viewer"),
+            ("operator.txt", "token-operator"),
+            ("admin.txt", "token-admin-restricted"),
+        ] {
+            write_file(
+                &dir,
+                &format!("conf/{file}"),
+                format!("{value}\n").as_bytes(),
+            );
+        }
+        let text = r#"
+[auth]
+mode = "applications"
+
+[[auth.applications]]
+id = "ci"
+role = "sender"
+destinations = ["local"]
+
+[[auth.applications.credentials]]
+token_file = "ci-current.txt"
+
+[[auth.applications.credentials]]
+token_file = "ci-next.txt"
+expires_at = "2030-01-01T00:00:00Z"
+
+[[auth.applications]]
+id = "dashboard"
+role = "viewer"
+destinations = []
+
+[[auth.applications.credentials]]
+token_file = "viewer.txt"
+
+[[auth.applications]]
+id = "ops"
+role = "operator"
+destinations = ["local", "other"]
+
+[[auth.applications.credentials]]
+token_file = "operator.txt"
+
+[[auth.applications]]
+id = "boss"
+role = "admin"
+scopes = ["history"]
+destinations = []
+
+[[auth.applications.credentials]]
+token_file = "admin.txt"
+
+[[destinations]]
+name = "local"
+kind = "webhook"
+url = "http://127.0.0.1:18081/ok"
+
+[[destinations]]
+name = "other"
+kind = "webhook"
+url = "http://127.0.0.1:18081/other"
+"#;
+        let config_path = write_config(&dir, text);
+        let cfg = load_config(&config_path, None).unwrap();
+        let now = parse_expires_at("2026-01-01T00:00:00Z").unwrap();
+        let auth = &cfg.auth;
+        assert!(auth.is_enabled());
+
+        // Overlapping credentials: both ci tokens authenticate as sender.
+        for token in ["token-ci-current", "token-ci-next"] {
+            let actor = auth.authenticate_at(Some(token), now).unwrap();
+            assert_eq!(actor.application_id(), "ci");
+            assert_eq!(actor.role(), Role::Sender);
+            assert_eq!(actor.scopes(), &[Scope::Send]);
+            assert!(actor.allows_destination("local"));
+            assert!(!actor.allows_destination("other"));
+        }
+
+        let viewer = auth.authenticate_at(Some("token-viewer"), now).unwrap();
+        assert_eq!(viewer.role(), Role::Viewer);
+        assert!(viewer.can(Scope::History) && !viewer.can(Scope::Send));
+
+        let operator = auth.authenticate_at(Some("token-operator"), now).unwrap();
+        assert_eq!(operator.role(), Role::Operator);
+        assert!(operator.can(Scope::Send) && operator.can(Scope::History));
+        assert!(!operator.can(Scope::Admin));
+
+        // Explicit scopes restrict the admin role: history only, and the
+        // admin guard (a scope check) refuses it.
+        let boss = auth
+            .authenticate_at(Some("token-admin-restricted"), now)
+            .unwrap();
+        assert_eq!(boss.role(), Role::Admin);
+        assert_eq!(boss.scopes(), &[Scope::History]);
+        assert!(boss.require_admin().is_err());
+
+        let rendered = format!("{cfg:?}");
+        assert_no_leak(
+            &rendered,
+            &[
+                "token-ci-current",
+                "token-ci-next",
+                "token-viewer",
+                "token-operator",
+                "token-admin-restricted",
+                &dir.display().to_string(),
+            ],
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table of malformed applications configs
+    fn applications_mode_malformed_configs_fail_closed() {
+        let dir = temp_dir("applications-malformed");
+        write_file(&dir, "conf/token.txt", b"token-one-synthetic\n");
+        write_file(&dir, "conf/token2.txt", b"token-two-synthetic\n");
+        write_file(&dir, "conf/token-dup.txt", b"token-one-synthetic\n");
+        let dest = r#"
+[[destinations]]
+name = "local"
+kind = "webhook"
+url = "http://127.0.0.1:18081/ok"
+"#;
+        let app = |id: &str, role: &str, extra: &str, destinations: &str, token: &str| {
+            format!(
+                "[[auth.applications]]\nid = \"{id}\"\nrole = \"{role}\"\n{extra}\ndestinations = {destinations}\n[[auth.applications.credentials]]\ntoken_file = \"{token}\"\n"
+            )
+        };
+        let valid_app = app("ci", "sender", "", "[\"local\"]", "token.txt");
+        let cases: Vec<String> = vec![
+            format!("[auth]\nmode = \"applications\"\n{dest}"),
+            format!("[auth]\nmode = \"applications\"\napplications = []\n{dest}"),
+            format!("[auth]\nmode = \"bearer\"\ntoken_file = \"token.txt\"\n{valid_app}{dest}"),
+            format!(
+                "[auth]\nmode = \"applications\"\ntoken_file = \"token.txt\"\n{valid_app}{dest}"
+            ),
+            format!(
+                "[auth]\nmode = \"applications\"\n{}",
+                app("ci", "superuser-synthetic", "", "[\"local\"]", "token.txt")
+            ),
+            format!(
+                "[auth]\nmode = \"applications\"\n{}",
+                app(
+                    "ci",
+                    "sender",
+                    "scopes = [\"publish\"]",
+                    "[\"local\"]",
+                    "token.txt"
+                )
+            ),
+            format!(
+                "[auth]\nmode = \"applications\"\n{}",
+                app(
+                    "ci",
+                    "sender",
+                    "scopes = [\"Send\"]",
+                    "[\"local\"]",
+                    "token.txt"
+                )
+            ),
+            format!(
+                "[auth]\nmode = \"applications\"\n{}",
+                app(
+                    "ci",
+                    "sender",
+                    "scopes = [\"send\", \"send\"]",
+                    "[\"local\"]",
+                    "token.txt"
+                )
+            ),
+            format!(
+                "[auth]\nmode = \"applications\"\n{}",
+                app("ci", "sender", "", "[\"local\", \"local\"]", "token.txt")
+            ),
+            format!(
+                "[auth]\nmode = \"applications\"\n{}",
+                app("ci", "sender", "", "[\"ghost-dest\"]", "token.txt")
+            ),
+            format!(
+                "[auth]\nmode = \"applications\"\n{}",
+                app("Bad Id", "sender", "", "[\"local\"]", "token.txt")
+            ),
+            // Missing role field.
+            format!(
+                "[auth]\nmode = \"applications\"\n[[auth.applications]]\nid = \"ci\"\ndestinations = [\"local\"]\n[[auth.applications.credentials]]\ntoken_file = \"token.txt\"\n{dest}"
+            ),
+            // Missing destinations field.
+            format!(
+                "[auth]\nmode = \"applications\"\n[[auth.applications]]\nid = \"ci\"\nrole = \"sender\"\n[[auth.applications.credentials]]\ntoken_file = \"token.txt\"\n{dest}"
+            ),
+            // No credentials.
+            format!(
+                "[auth]\nmode = \"applications\"\n[[auth.applications]]\nid = \"ci\"\nrole = \"sender\"\ndestinations = [\"local\"]\ncredentials = []\n{dest}"
+            ),
+            // Inline token instead of token_file.
+            format!(
+                "[auth]\nmode = \"applications\"\n[[auth.applications]]\nid = \"ci\"\nrole = \"sender\"\ndestinations = [\"local\"]\n[[auth.applications.credentials]]\ntoken = \"token-one-synthetic\"\n{dest}"
+            ),
+            // Invalid expiry value.
+            format!(
+                "[auth]\nmode = \"applications\"\n[[auth.applications]]\nid = \"ci\"\nrole = \"sender\"\ndestinations = [\"local\"]\n[[auth.applications.credentials]]\ntoken_file = \"token.txt\"\nexpires_at = \"next-tuesday-synthetic\"\n{dest}"
+            ),
+            // revoked must be a boolean.
+            format!(
+                "[auth]\nmode = \"applications\"\n[[auth.applications]]\nid = \"ci\"\nrole = \"sender\"\ndestinations = [\"local\"]\n[[auth.applications.credentials]]\ntoken_file = \"token.txt\"\nrevoked = \"yes\"\n{dest}"
+            ),
+            // Duplicate application ids.
+            format!(
+                "[auth]\nmode = \"applications\"\n{}{}{dest}",
+                app("ci", "sender", "", "[\"local\"]", "token.txt"),
+                app("ci", "viewer", "", "[]", "token2.txt")
+            ),
+            // Two credentials sharing one token value (different apps).
+            format!(
+                "[auth]\nmode = \"applications\"\n{}{}{dest}",
+                app("one", "sender", "", "[\"local\"]", "token.txt"),
+                app("two", "sender", "", "[\"local\"]", "token-dup.txt")
+            ),
+        ];
+        for text in &cases {
+            let config_path = write_config(&dir, text);
+            let e = load_config(&config_path, None).unwrap_err();
+            assert_no_leak(
+                &e.to_string(),
+                &[
+                    "token-one-synthetic",
+                    "token-two-synthetic",
+                    "superuser-synthetic",
+                    "next-tuesday-synthetic",
+                    &dir.display().to_string(),
+                ],
+            );
+            assert_no_leak(&format!("{e:?}"), &["token-one-synthetic"]);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_bearer_supports_expiry_and_revocation() {
+        let dir = temp_dir("legacy-lifecycle");
+        write_file(&dir, "conf/auth-token.txt", b"token-legacy-synthetic\n");
+        let now = parse_expires_at("2026-01-01T00:00:00Z").unwrap();
+
+        // Build the variants from AUTH_AND_ONE's destinations-only suffix.
+        let suffix = &AUTH_AND_ONE[AUTH_AND_ONE.find("[[destinations]]").unwrap()..];
+        for (extra, expected) in [
+            (
+                "expires_at = \"2000-01-01T00:00:00Z\"\n",
+                AuthenticationFailure::ExpiredCredential,
+            ),
+            ("revoked = true\n", AuthenticationFailure::RevokedCredential),
+        ] {
+            let text = format!(
+                "[auth]\nmode = \"bearer\"\ntoken_file = \"auth-token.txt\"\n{extra}\n{suffix}"
+            );
+            let config_path = write_config(&dir, &text);
+            let cfg = load_config(&config_path, None).unwrap();
+            assert_eq!(
+                cfg.auth
+                    .authenticate_at(Some("token-legacy-synthetic"), now)
+                    .unwrap_err(),
+                expected,
+                "{}",
+                expected.as_str()
+            );
+            assert!(!cfg.auth.authorizes(Some("token-legacy-synthetic")));
+        }
+
+        let live = format!(
+            "[auth]\nmode = \"bearer\"\ntoken_file = \"auth-token.txt\"\nexpires_at = \"2030-01-01T00:00:00Z\"\n{suffix}"
+        );
+        let config_path = write_config(&dir, &live);
+        let cfg = load_config(&config_path, None).unwrap();
+        let actor = cfg
+            .auth
+            .authenticate_at(Some("token-legacy-synthetic"), now)
+            .unwrap();
+        assert_eq!(actor.application_id(), "legacy-bearer");
+        assert!(actor.require_admin().is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn custom_resolver_replaces_file_resolution_and_its_errors_are_discarded() {
+        use crate::secrets::{SecretReferenceResolver, SecretResolveError};
+
+        struct MapResolver {
+            values: BTreeMap<String, String>,
+        }
+        impl SecretReferenceResolver for MapResolver {
+            fn resolve_secret(&self, reference: &str) -> Result<String, SecretResolveError> {
+                // Deliberately leaky error text: the config layer must
+                // discard it, which the assertions below pin.
+                self.values.get(reference).cloned().ok_or_else(|| {
+                    SecretResolveError::new(format!("missing reference {reference}"))
+                })
+            }
+        }
+
+        let text = r#"
+[auth]
+mode = "bearer"
+token_file = "memory:legacy"
+
+[[destinations]]
+name = "local"
+kind = "webhook"
+url_file = "memory:url"
+[destinations.header_files]
+Authorization = "memory:header"
+"#;
+        let mut values = BTreeMap::new();
+        values.insert("memory:legacy".to_owned(), "token-from-resolver".to_owned());
+        values.insert(
+            "memory:url".to_owned(),
+            "http://127.0.0.1:18081/ok".to_owned(),
+        );
+        values.insert(
+            "memory:header".to_owned(),
+            "Bearer synthetic-header-from-resolver".to_owned(),
+        );
+        let resolver = MapResolver { values };
+        let cfg = parse_config_str_with_resolver(text, None, &resolver).unwrap();
+        assert!(cfg.auth.authorizes(Some("token-from-resolver")));
+        assert_eq!(
+            cfg.destinations[0].url().as_str(),
+            "http://127.0.0.1:18081/ok"
+        );
+        assert_eq!(
+            cfg.destinations[0].headers()["Authorization"],
+            "Bearer synthetic-header-from-resolver"
+        );
+
+        let empty = MapResolver {
+            values: BTreeMap::new(),
+        };
+        let e = parse_config_str_with_resolver(text, None, &empty).unwrap_err();
+        assert_no_leak(
+            &e.to_string(),
+            &["memory:legacy", "memory:url", "memory:header"],
+        );
+    }
+
+    #[test]
+    fn vaelkeep_reference_loads_from_the_projected_mount() {
+        let dir = temp_dir("vaelkeep-config");
+        write_file(&dir, "conf/vaelkeep/ci-token", b"token-mounted-one\n");
+        let text = r#"
+[auth]
+mode = "bearer"
+token_file = "vaelkeep:ci-token"
+
+[[destinations]]
+name = "local"
+kind = "webhook"
+url = "http://127.0.0.1:18081/ok"
+"#;
+        let config_path = write_config(&dir, text);
+        let cfg = load_config(&config_path, None).unwrap();
+        assert!(cfg.auth.authorizes(Some("token-mounted-one")));
+
+        // Startup-only: rotating the mounted file needs a reload.
+        write_file(&dir, "conf/vaelkeep/ci-token", b"token-mounted-two\n");
+        assert!(cfg.auth.authorizes(Some("token-mounted-one")));
+        assert!(!cfg.auth.authorizes(Some("token-mounted-two")));
+        let reloaded = load_config(&config_path, None).unwrap();
+        assert!(reloaded.auth.authorizes(Some("token-mounted-two")));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

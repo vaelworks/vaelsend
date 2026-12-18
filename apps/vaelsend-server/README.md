@@ -20,14 +20,30 @@ format-selection rules) and
 [`../../config.example.toml`](../../config.example.toml) for an annotated
 sample using fake local endpoints.
 
-Optional `[auth] mode = "bearer"` + `token_file` gates
-`POST /v1/notifications` before its body is read (uniform `401` +
-`WWW-Authenticate: Bearer`, zero sends; `/up` stays public); absent
-`[auth]` preserves local trust. Destination `url_file` / `header_files`
-and the auth `token_file` are startup-only files resolved relative to
-the config directory, bounded and revalidated after resolution — rotate
-by replacing the file and restarting. `parse_config_str` rejects file
-references. See the root README's Configuration section for the rules.
+Optional auth gates `POST /v1/notifications` before its body is read
+(uniform `401` + `WWW-Authenticate: Bearer`, zero sends; `/up` stays
+public): `mode = "bearer"` is the legacy single sender-only token, and
+`mode = "applications"` names identities with roles, scopes,
+per-application destination allowlists, and overlapping credentials
+(expiry/revocation included) — authenticated actors lacking `send` or
+naming a non-allowlisted destination get `403`. Absent `[auth]`
+preserves local trust (also sender-only as an actor). Reusable
+authorization lives in `auth` (`AuthConfig::authenticate_at` /
+`authorize_token` return an `Actor`; `Actor::require_scope` /
+`require_admin` guard future endpoints). Secret references resolve once
+at startup through a `SecretReferenceResolver` (`secrets` module):
+plain paths relative to the config directory, `vaelkeep:<name>` under
+the operator-projected `<config-dir>/vaelkeep/` mount (projected files
+only — no remote API is called or assumed), or a caller-supplied
+resolver via `load_config_with_resolver` /
+`parse_config_str_with_resolver`; all file-backed values are bounded
+and revalidated after resolution, and rotation/revocation is by
+restart. `parse_config_str` rejects file references. Sanitized audit
+events (credential lifecycle, auth outcomes, denials — never secrets or
+paths) go through an `AuditSink` (default: tracing); embedders pass a
+ledger sink via `build_application_with_audit` /
+`build_router_with_audit`. See the root README's Configuration section
+for the full rules.
 
 Examples (all loopback, all safe to run):
 

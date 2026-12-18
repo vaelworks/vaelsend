@@ -35,7 +35,34 @@ max_concurrency = 4
 # send nothing. GET /up stays public. Rotate by replacing the token
 # file and restarting the server; the running process keeps the token
 # it loaded at startup. Any malformed [auth] table (unknown mode,
-# missing token_file, unknown keys) fails startup closed.
+# missing token_file, unknown keys) fails startup closed. The legacy
+# token authenticates as a sender-only actor (all configured
+# destinations; never history/admin), and may also carry
+# `expires_at = "2030-01-01T00:00:00Z"` and/or `revoked = true`.
+#
+# Alternatively, named application identities (cannot be combined with
+# the top-level token_file above): each application has a role
+# (sender/viewer/operator/admin), optional exact `scopes`, a required
+# destination allowlist, and 1-8 credentials that may overlap during
+# rotation and may expire or be revoked. Authenticated actors without
+# the `send` scope, or naming a non-allowlisted destination, get a
+# uniform 403 and send nothing:
+#
+# [auth]
+# mode = "applications"
+#
+# [[auth.applications]]
+# id = "ci-runner"
+# role = "sender"
+# destinations = ["local-webhook"]
+#
+# [[auth.applications.credentials]]
+# token_file = "secrets/ci-runner-token.txt"
+#
+# [[auth.applications.credentials]]
+# token_file = "vaelkeep:ci-runner-next-token"
+# expires_at = "2030-01-01T00:00:00Z"
+# revoked = false
 
 # Preconfigured destinations. Callers name these in the request's
 # "destinations" list; callers can never supply URLs.
@@ -46,7 +73,11 @@ max_concurrency = 4
 # A destination's URL and header values can instead live in startup-only
 # files, resolved relative to this config file's directory (bounded
 # regular UTF-8 files, one trailing newline stripped, revalidated like
-# inline values; rotate by replacing the file and restarting). Exactly
+# inline values; rotate by replacing the file and restarting). A
+# reference instead written `vaelkeep:<name>` (any *_file field) resolves
+# under the operator-projected mount `<config-dir>/vaelkeep/<name>`,
+# where deployment tooling projects VaelKeep-held secrets as files —
+# VaelSend calls no remote API. Exactly
 # one of `url` / `url_file` is required — specifying both is a startup
 # error — and header names must not collide case-insensitively across
 # inline `headers` and `header_files`. As an alternative shape for

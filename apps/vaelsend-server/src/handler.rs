@@ -16,6 +16,8 @@
 //! before strict validation could run. Reading the raw body here keeps
 //! every rejection in `VaelSend`'s stable envelope.
 
+use std::time::SystemTime;
+
 use laravel::axum::body::to_bytes;
 use laravel::axum::extract::Request as AxumRequest;
 use laravel::container::Inject;
@@ -23,7 +25,8 @@ use laravel::prelude::*;
 use serde::Serialize;
 use vaelsend_core::{DestinationResult, Dispatcher, parse_notification};
 
-use crate::config_file::AuthConfig;
+use crate::audit::{AuditEvent, AuditSinkHandle};
+use crate::auth::{Actor, AuthConfig, AuthenticationFailure, Scope};
 
 /// Error envelope: `{"error": {"code", "message", "field"?, "destination"?}}`.
 #[derive(Debug, Serialize)]
@@ -100,18 +103,39 @@ fn extract_bearer_token(value: &str) -> Option<&str> {
     Some(token)
 }
 
-/// Returns the token presented by the request's single `Authorization`
-/// header, or `None` when the header is absent, duplicated, not valid
-/// header text, or malformed. Duplicate headers are an authentication
-/// failure even if one of them carries the right token.
-fn presented_bearer_token(request: &AxumRequest) -> Option<String> {
+/// The single uniform authorization-failure response for an
+/// authenticated actor that may not do what it asked (missing `send`
+/// scope, or a destination outside its allowlist): `403` with no
+/// challenge header — the credential was accepted, the action was not.
+fn forbidden_response() -> Response {
+    error_response(403, "forbidden", "forbidden", None, None)
+}
+
+/// What credential (if any) a request presented, classified for audit.
+/// Every non-token outcome is the same uniform `401` on the wire;
+/// duplicates are a failure even if one header carries the right token.
+enum PresentedCredential {
+    Absent,
+    Malformed,
+    Duplicate,
+    Token(String),
+}
+
+fn presented_credential(request: &AxumRequest) -> PresentedCredential {
     let mut values = request.headers().get_all("authorization").iter();
-    let first = values.next()?;
+    let Some(first) = values.next() else {
+        return PresentedCredential::Absent;
+    };
     if values.next().is_some() {
-        return None;
+        return PresentedCredential::Duplicate;
     }
-    let value = first.to_str().ok()?;
-    extract_bearer_token(value).map(ToOwned::to_owned)
+    let Ok(value) = first.to_str() else {
+        return PresentedCredential::Malformed;
+    };
+    match extract_bearer_token(value) {
+        Some(token) => PresentedCredential::Token(token.to_owned()),
+        None => PresentedCredential::Malformed,
+    }
 }
 
 fn is_json_content_type(value: Option<&str>) -> bool {
@@ -120,15 +144,66 @@ fn is_json_content_type(value: Option<&str>) -> bool {
     essence.eq_ignore_ascii_case("application/json")
 }
 
+/// Authenticates the request and requires the `send` scope, emitting
+/// sanitized audit events along the way. On failure returns the
+/// response to send back: the uniform `401` for any authentication
+/// failure, or `403` when an authenticated actor lacks `send`. Runs
+/// before the body is read. Local trust examines no headers at all
+/// (duplicates and malformed values included); its actor is send-only
+/// by construction in `AuthConfig::authenticate_at`.
+fn authenticate_request(
+    auth: &AuthConfig,
+    audit: &AuditSinkHandle,
+    request: &AxumRequest,
+) -> Result<Actor, Response> {
+    let now = SystemTime::now();
+    let authentication = if auth.is_enabled() {
+        match presented_credential(request) {
+            PresentedCredential::Absent => Err(AuthenticationFailure::Missing),
+            PresentedCredential::Malformed => Err(AuthenticationFailure::Malformed),
+            PresentedCredential::Duplicate => Err(AuthenticationFailure::Duplicate),
+            PresentedCredential::Token(token) => auth.authenticate_at(Some(&token), now),
+        }
+    } else {
+        auth.authenticate_at(None, now)
+    };
+    let actor = match authentication {
+        Ok(actor) => actor,
+        Err(reason) => {
+            audit.emit(&AuditEvent::AuthenticationFailed { reason });
+            return Err(unauthorized_response());
+        }
+    };
+    audit.emit(&AuditEvent::AuthenticationSucceeded {
+        application_id: actor.application_id().to_owned(),
+        role: actor.role(),
+        scopes: actor.scopes().to_vec(),
+    });
+    if let Err(error) = actor.require_scope(Scope::Send) {
+        audit.emit(&AuditEvent::AuthorizationDenied {
+            application_id: actor.application_id().to_owned(),
+            role: actor.role(),
+            required_scope: error.required_scope(),
+        });
+        return Err(forbidden_response());
+    }
+    Ok(actor)
+}
+
 /// Validates and fans out one notification batch.
 ///
-/// When bearer auth is configured, this first requires exactly one
-/// well-formed `Authorization: Bearer <token>` header matching the
-/// configured token (constant-time comparison). Absent, wrong,
-/// malformed, or duplicate credentials all get the same `401`
-/// `unauthorized` envelope with `WWW-Authenticate: Bearer`, before the
-/// body is read — including for oversized bodies — and nothing is sent.
-/// With local-trust auth (the default) no credential is checked.
+/// When credentials are configured, this first requires exactly one
+/// well-formed `Authorization: Bearer <token>` header matching a usable
+/// (unexpired, unrevoked) credential (constant-time comparison).
+/// Absent, wrong, malformed, duplicate, expired, and revoked credentials
+/// all get the same `401` `unauthorized` envelope with
+/// `WWW-Authenticate: Bearer`, before the body is read — including for
+/// oversized bodies — and nothing is sent. An authenticated actor
+/// without the `send` scope gets `403` at the same pre-body point, and
+/// one naming a destination outside its per-application allowlist gets
+/// `403` after strict parsing but before preflight or dispatch; both
+/// send nothing. With local trust (the default) no credential is
+/// checked and the send-only local-trust actor applies.
 ///
 /// Request body (JSON, at most 16 KiB): the paired non-blank `title`/
 /// `body` text fallback and/or typed variants (`markdown`, `html`,
@@ -144,6 +219,7 @@ fn is_json_content_type(value: Option<&str>) -> bool {
 pub async fn create(
     dispatcher: Inject<Dispatcher>,
     auth: Inject<AuthConfig>,
+    audit: Inject<AuditSinkHandle>,
     request: AxumRequest,
 ) -> Response {
     // Authentication gate, before anything else: no content-type check
@@ -154,9 +230,10 @@ pub async fn create(
     // `application.rs`) precisely so its routing-time length check
     // cannot preempt this gate; the transport cap is enforced after
     // authentication, when the body is read.
-    if auth.is_enabled() && !auth.authorizes(presented_bearer_token(&request).as_deref()) {
-        return unauthorized_response();
-    }
+    let actor = match authenticate_request(&auth, &audit, &request) {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
     let content_type = request
         .headers()
         .get("content-type")
@@ -207,6 +284,21 @@ pub async fn create(
             );
         }
     };
+
+    // Per-application destination allowlist: checked on the strictly
+    // parsed request, before preflight and any dispatch, so a refused
+    // batch sends nothing anywhere (roles do not bypass allowlists).
+    if let Some(destination) = notification
+        .destinations
+        .iter()
+        .find(|name| !actor.allows_destination(name))
+    {
+        audit.emit(&AuditEvent::DestinationNotAllowed {
+            application_id: actor.application_id().to_owned(),
+            destination: destination.clone(),
+        });
+        return forbidden_response();
+    }
 
     let plan = match dispatcher.preflight(&notification) {
         Ok(plan) => plan,
@@ -273,6 +365,40 @@ mod tests {
         ] {
             assert_eq!(extract_bearer_token(malformed), None, "{malformed:?}");
         }
+    }
+
+    #[test]
+    fn presented_credential_classifies_absent_duplicate_and_token() {
+        let build = |values: &[&str]| {
+            let mut builder = AxumRequest::builder().uri("/v1/notifications");
+            for value in values {
+                builder = builder.header("authorization", *value);
+            }
+            builder.body(laravel::axum::body::Body::empty()).unwrap()
+        };
+        assert!(matches!(
+            presented_credential(&build(&[])),
+            PresentedCredential::Absent
+        ));
+        assert!(matches!(
+            presented_credential(&build(&["Bearer synthetic-token"])),
+            PresentedCredential::Token(_)
+        ));
+        assert!(matches!(
+            presented_credential(&build(&["Bearer a", "Bearer a"])),
+            PresentedCredential::Duplicate
+        ));
+        assert!(matches!(
+            presented_credential(&build(&["Basic synthetic-token"])),
+            PresentedCredential::Malformed
+        ));
+    }
+
+    #[test]
+    fn forbidden_response_is_the_uniform_403() {
+        let response = forbidden_response();
+        assert_eq!(response.status().as_u16(), 403);
+        assert!(response.headers().get("www-authenticate").is_none());
     }
 
     #[test]

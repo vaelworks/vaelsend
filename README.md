@@ -11,29 +11,41 @@ VaelSend is a first slice. It answers one question well: *given a validated
 notification in one of several typed formats, make at most one delivery
 attempt per named destination per batch (no delivery guarantee) using its
 best supported representation, and report per-destination outcomes honestly.*
-Callers authenticate with an optional bearer token (see
-[Authentication](#authentication)); without one configured, the historical
-local-trust model applies.
+Callers authenticate with optional bearer credentials (see
+[Authentication](#authentication)): named per-application identities with
+roles, scopes, and destination allowlists when the operator configures
+them, a single legacy bearer token, or — absent any `[auth]` table — the
+historical local-trust model.
 
 ## Trust model (read this first)
 
 - **Loopback only.** The server refuses any non-loopback bind address
   (config file, `--bind`, and `VAELSEND_BIND` are all validated). It is
   meant to be reached by local processes on the same machine.
-- **Optional bearer authentication; local trust otherwise.** With no
-  `[auth]` table, anyone who can connect to the loopback port can send to
-  every configured destination — the documented local-trust boundary: do
-  not port-forward, proxy, or tunnel this port to a network you do not
-  fully trust. With `[auth] mode = "bearer"` (token read from a
-  `token_file` at startup), every `POST /v1/notifications` must carry
-  exactly one well-formed `Authorization: Bearer <token>` header. The
-  gate runs before the body is read — including for oversized bodies,
-  which get `401`, not `413` — and absent, wrong, malformed, or duplicate
-  credentials all receive the same `401` envelope with a
-  `WWW-Authenticate: Bearer` challenge and cause zero sends. `GET /up`
-  stays public. The token is compared in constant time, loaded once at
-  startup, and rotated by replacing the file and restarting the server.
-  Authentication never relaxes the loopback bind rule.
+- **Optional bearer authentication in three modes; local trust
+  otherwise.** With no `[auth]` table, anyone who can connect to the
+  loopback port can send to every configured destination — the documented
+  local-trust boundary: do not port-forward, proxy, or tunnel this port
+  to a network you do not fully trust. With `[auth] mode = "bearer"` (one
+  token from a `token_file`, optionally with `expires_at`/`revoked`),
+  every `POST /v1/notifications` must carry exactly one well-formed
+  `Authorization: Bearer <token>` header; that token authenticates as a
+  *sender-only* legacy actor (all configured destinations, never history
+  or admin — a legacy token is never accidentally an administrator). With
+  `[auth] mode = "applications"`, named application identities each
+  authenticate with their own credentials (several overlapping
+  credentials per application for rotation; each may expire or be
+  revoked), and act within their role's scopes and destination allowlist
+  only. The gate runs before the body is read — including for oversized
+  bodies, which get `401`, not `413` — and absent, wrong, malformed,
+  duplicate, expired, or revoked credentials all receive the same `401`
+  envelope with a `WWW-Authenticate: Bearer` challenge and cause zero
+  sends. An authenticated actor that lacks the `send` scope, or that
+  names a destination outside its allowlist, gets `403` instead, also
+  sending nothing. `GET /up` stays public. Credentials are compared in
+  constant time, loaded once at startup, and rotated by replacing the
+  secret and restarting the server. Authentication never relaxes the
+  loopback bind rule.
 - **No caller-supplied URLs.** Requests name destinations; the operator's
   config file supplies URLs and static headers. Unknown destination names
   are rejected before anything is sent.
@@ -106,8 +118,8 @@ variant is validated even if a destination does not select it.
 
 ### Authentication
 
-Only when the operator configures `[auth] mode = "bearer"` (see
-[Configuration](#configuration)):
+Only when the operator configures credentials (`mode = "bearer"` or
+`mode = "applications"`, see [Configuration](#configuration)):
 
 - Send exactly one header: `Authorization: Bearer <token>` — scheme
   case-insensitive, exactly one space, then the token with no other
@@ -115,12 +127,44 @@ Only when the operator configures `[auth] mode = "bearer"` (see
   carries the right token.
 - The token is checked in constant time, before the body is read, the
   content type is examined, or anything is parsed or sent. Absent,
-  wrong, malformed, and duplicate credentials all get the identical
-  response — `401` with
+  wrong, malformed, duplicate, expired, and revoked credentials all get
+  the identical response — `401` with
   `{"error":{"code":"unauthorized","message":"unauthorized"}}` and a
   `WWW-Authenticate: Bearer` header — including for oversized bodies
-  (which would otherwise be `413`). Zero sends happen.
+  (which would otherwise be `413`). Zero sends happen. (Which of those
+  it was is recorded only in the audit event, never on the wire.)
+- Authentication success yields an *actor*: a named application identity
+  with a role and effective scopes. Authorization then distinguishes
+  `403` from `401`:
+  - An actor without the `send` scope gets `403`
+    (`{"error":{"code":"forbidden","message":"forbidden"}}`, no
+    challenge header) at the same before-the-body point.
+  - An actor with `send` that names a destination outside its
+    per-application allowlist gets the same `403` after strict parsing
+    but before format preflight or any dispatch — zero sends, including
+    to allowlisted destinations in the same batch. Roles do not bypass
+    allowlists (an `admin` identity is still confined to its list).
 - `GET /up` never requires a credential.
+
+Roles and scopes (applications mode) — a role is an identity class, a
+scope is the permission an endpoint actually checks:
+
+| Role | Default scopes | Can send? |
+|---|---|---|
+| `sender` | `send` | yes, allowlist only |
+| `viewer` | `history` | no (`403`) |
+| `operator` | `send`, `history` | yes, allowlist only |
+| `admin` | `send`, `history`, `admin` | yes, allowlist only |
+
+An application may list explicit `scopes`, which then apply *exactly*
+(a restricted `admin` without the `admin` scope does not pass an admin
+guard — there is no accidental administrator). The legacy bearer token
+and local trust both authenticate as sender-class actors with only the
+`send` scope: usable here, refused by history/admin guards. Library
+callers reuse the same core: `AuthConfig::authenticate_at` /
+`authorize_token` return the `Actor`, and `Actor::require_scope` /
+`require_admin` are the guards future history/admin (including async)
+endpoints should call.
 
 With no `[auth]` table there is no gate and no header is examined
 (local trust, as before).
@@ -232,7 +276,8 @@ Validation/preflight failure — stable envelope, nothing is sent:
 
 | `code` | HTTP | Meaning |
 |---|---|---|
-| `unauthorized` | 401 | Bearer auth is enabled and the `Authorization` header is absent, wrong, malformed, or duplicated. Uniform envelope plus `WWW-Authenticate: Bearer`; checked before the body, so it wins over every row below; nothing is sent |
+| `unauthorized` | 401 | Bearer auth is enabled and the `Authorization` header is absent, wrong, malformed, or duplicated — or the token matches an expired or revoked credential. Uniform envelope plus `WWW-Authenticate: Bearer`; checked before the body, so it wins over every row below; nothing is sent |
+| `forbidden` | 403 | Authenticated, but the actor lacks the `send` scope (checked before the body) or named a destination outside its per-application allowlist (checked after strict parsing, before preflight/dispatch). Uniform envelope, no challenge header; nothing is sent |
 | `invalid_content_type` | 415 | `Content-Type` is not `application/json` |
 | `payload_too_large` | 413 | Body over 16 KiB (or the 1 MiB transport cap) |
 | `invalid_json` | 400 | Malformed JSON, non-object body, duplicate keys, trailing data |
@@ -261,14 +306,32 @@ for the annotated shape:
   with or without auth; there is no option to widen it.
 - `[delivery]` — `timeout_ms` (100–30,000; default 3,000) per send,
   `max_concurrency` (1–16; default 4) simultaneous sends per batch.
-- `[auth]` — optional. Absent means local trust (no credential checked).
-  When present it must be exactly `mode = "bearer"` plus
-  `token_file = "<path>"`; there is no inline-token setting. Any other
-  mode, a missing `token_file`, or an unknown key is a startup error —
-  the server fails closed rather than starting unauthenticated. The
-  token file is read once at startup (see the file rules below); the
-  loaded token must be non-empty visible ASCII with no spaces or
-  controls.
+- `[auth]` — optional, in exactly one of two modes. Absent means local
+  trust (no credential checked). Any other mode, fields from the wrong
+  mode, a missing required field, or an unknown key is a startup error —
+  the server fails closed rather than starting unauthenticated. There is
+  no inline-token setting in either mode; tokens come only from secret
+  references (see the file rules below) and must be non-empty visible
+  ASCII with no spaces or controls.
+  - `mode = "bearer"` (legacy single token): `token_file`, plus optional
+    `expires_at` (RFC 3339 instant; the credential is invalid at and
+    after it) and `revoked = true`. Authenticates as the sender-only
+    `legacy-bearer` actor for all configured destinations — never
+    history/admin.
+  - `mode = "applications"`: named identities, 1–64 applications, each
+    `[[auth.applications]]` with `id` (unique), `role`
+    (`sender`/`viewer`/`operator`/`admin`), optional `scopes` (exact
+    subset of `send`/`history`/`admin`; omitted means the role's
+    defaults from the table above), a required `destinations` allowlist
+    (may be empty to allow none; every name must be a configured
+    destination, duplicates rejected), and 1–8
+    `[[auth.applications.credentials]]`, each with a `token_file` plus
+    optional `expires_at`/`revoked` as above. Multiple credentials per
+    application overlap during rotation; no two credentials anywhere may
+    share a token value. A revoked credential never authenticates
+    (presenting its token is a `401`, like an expired one) and an expired
+    one stops authenticating at its instant — both take effect on the
+    restart that reloads the config.
 - `[[destinations]]` — `name`, `kind`
   (`webhook`/`generic`, `slack`, `teams`, `discord`), and exactly one of
   `url` (inline) or `url_file` (path). Optional static headers come from
@@ -287,21 +350,45 @@ within either source — when the names differ only by letter case (HTTP
 header names are case-insensitive). Resolved URLs and headers are
 revalidated by exactly the same rules as inline ones, after resolution.
 
-**Secret-file rules** (for `token_file`, `url_file`, and each
-`header_files` entry): read once at startup when the config loads;
-relative paths resolve against the config file's directory (absolute
-paths are used as-is), not the process working directory. Each file must
-be a regular UTF-8 file of at most 4,096 bytes, and its contents have
-exactly one trailing LF or CRLF stripped (editors add one; a second
-newline, a bare CR, a tab, or any other control character — or an empty
-file — is rejected). Unreadable, non-regular, oversized, non-UTF-8, or
-invalid files are startup errors whose messages name neither the path
-nor the contents. `parse_config_str` has no config directory and
-rejects every file reference. Because files are loaded once,
-**rotation means replacing the file and restarting the server**;
-running processes keep the values they loaded. Protect the files like
-the secrets they are (owner-only permissions, outside git; the sample
-paths under `secrets/` are git-ignored).
+**Secret reference rules** (for every `token_file`, `url_file`, and
+`header_files` entry): references are resolved once at startup through
+a replaceable `SecretReferenceResolver` (`load_config_with_resolver` /
+`parse_config_str_with_resolver` accept a caller-supplied one; the
+config layer discards resolver error details and fails startup with a
+static message). The default composite resolver dispatches as follows:
+a plain path resolves relative to the config file's directory
+(absolute paths are used as-is), not the process working directory;
+a `vaelkeep:<name>` reference resolves under the operator-projected
+mount `<config-dir>/vaelkeep/<name>` — that is how `VaelKeep`-held
+secrets arrive, projected as files by the operator's deployment
+tooling. No `VaelKeep` (or any other remote) API is called or assumed;
+a future remote source would implement the same resolver interface.
+Mount names cannot escape the mount (`..`, absolute, or backslash
+forms are rejected). File-backed resolution requires a regular UTF-8
+file of at most 4,096 bytes whose contents have exactly one trailing
+LF or CRLF stripped (editors add one; a second newline, a bare CR, a
+tab, or any other control character — or an empty file — is rejected).
+Unreadable, non-regular, oversized, non-UTF-8, or invalid secrets are
+startup errors whose messages name neither the reference nor the
+contents. `parse_config_str` has no resolver and rejects every file
+reference. Because resolution happens once at startup, **rotation and
+revocation mean replacing the secret/config and restarting the
+server**; running processes keep the values they loaded. Protect the
+files like the secrets they are (owner-only permissions, outside git;
+the sample paths under `secrets/` are git-ignored).
+
+**Audit.** The server emits sanitized audit events (`vaelsend_server::AuditEvent`)
+through an `AuditSink`: credential lifecycle at startup (loaded /
+expired / revoked per credential) and, per request, authentication
+success/failure (with the failure category: missing, malformed,
+duplicate, unknown, expired, revoked), scope denials, and allowlist
+denials. Events contain application ids, roles, scopes, failure
+categories, configured destination names, and expiry instants only —
+never tokens, header values, paths, URLs, or bodies. The default sink
+logs them as structured `tracing` events; a ledger integration
+implements `AuditSink` and passes it to `build_application_with_audit`
+/ `build_router_with_audit`. VaelSend ships no ledger and writes no
+audit store itself.
 
 Sends are bounded-concurrency but results always follow request order.
 
@@ -310,7 +397,7 @@ Sends are bounded-concurrency but results always follow request order.
 | Path | What it is |
 |---|---|
 | `crates/vaelsend-core` | Transport-independent domain logic: strict parsing/validation, destination/delivery config validation, per-kind drivers with preference lists, preflight + bounded dispatch. No HTTP server code. |
-| `apps/vaelsend-server` | The `laravel-rust` application: routing, middleware, container-registered dispatcher and auth config, the `POST /v1/notifications` handler (bearer gate before the raw body is read, then strict parsing), TOML config loading with startup-only secret-file resolution, loopback binary, loopback integration tests, and runnable examples. The workspace takes **no direct `axum` dependency** — handlers are Laravel handlers; `laravel::axum` is only the framework's re-export used for serving and the raw request type. |
+| `apps/vaelsend-server` | The `laravel-rust` application: routing, middleware, container-registered dispatcher, auth config, and audit sink; the `POST /v1/notifications` handler (authentication to an actor and the `send`-scope check before the raw body is read, destination allowlist after strict parsing, before dispatch); TOML config loading with startup-only secret resolution behind a replaceable resolver (local files and `VaelKeep` mounted references); loopback binary, loopback integration tests, and runnable examples. The workspace takes **no direct `axum` dependency** — handlers are Laravel handlers; `laravel::axum` is only the framework's re-export used for serving and the raw request type. |
 | `config.example.toml` | Sample operator config with fake local fixture endpoints. |
 | `eng/` | Repository gates (see `eng/README.md`). |
 
@@ -327,14 +414,20 @@ Slack, Microsoft Teams, Discord; typed variants `markdown`, `card`,
 `message` (+ validated `html`/`email`/`push` for future drivers);
 loopback-only server; preflight format selection; optional bearer-token
 caller authentication with file-backed secrets (`token_file`, `url_file`,
-`header_files`).
+`header_files`); named application identities with overlapping credentials,
+expiry/revocation, roles/scopes, and per-app destination allowlists;
+replaceable secret resolvers (including `VaelKeep` mounted references);
+and sanitized audit events behind an `AuditSink` ledger interface.
 
 Planned channels (each a future driver kind selecting existing variants
 where honest): **email** (SMTP/SES — selects `email`/`html`), **push**
 (Web Push/APNs/FCM — selects `push`), **SMS**, **Telegram**, **Matrix**,
 **Mattermost / Rocket.Chat**, **Google Chat**, **ntfy / Gotify**,
 **PagerDuty / Opsgenie-style incident creation**, **syslog / MQTT**
-sinks. Also planned: the separate Alertmanager adapter protocol.
+sinks. Also planned: history/admin endpoints behind the existing actor
+authorization guards (which already return the actor for those checks,
+including from async handlers), and the separate Alertmanager adapter
+protocol.
 
 Not planned as silent conversions: a driver will only claim a format it
 can carry without loss (hence `html` stays unclaimed until an email
