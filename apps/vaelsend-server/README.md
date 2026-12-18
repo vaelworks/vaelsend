@@ -63,6 +63,13 @@ available for runtime wiring), wired via `build_*_with_admin_store`;
 the shipped binary wires no store yet and fails admin endpoints closed
 with `503` (runtime-branch wiring). Tests use both a synthetic
 in-memory store and the real SQLite adapter with restart persistence.
+Retention maintenance lives in the `maintenance` module (`Maintenance`
+over the shared ledger + persisted retention settings): opt-in by
+default, bounded `run_once` for the runtime branch to call at startup
+and periodically, leased-job-safe payload pruning, and atomic verified
+metadata archiving (digest-named files in the operator-selected
+directory, readback-verified before any exact prune; no caller paths,
+no overwrites) once archival is enabled and configured.
 Secret files open non-blockingly on Unix (FIFO-safe) and VaelKeep
 mounted targets are containment-checked on the opened file (internal
 projected symlinks pass, escapes fail closed).

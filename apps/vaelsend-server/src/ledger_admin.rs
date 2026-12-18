@@ -26,7 +26,10 @@
 //! - **Seeding** (first construction only, idempotent): providers and
 //!   destinations are derived from the operator's preconfigured TOML
 //!   destinations (names/kinds only — URLs and header values are never
-//!   read), plus one sample template and disabled-by-default retention.
+//!   read), plus one editable sample template (`Sample: Deploy
+//!   finished` — clearly labelled starter content, not real data;
+//!   pre-existing unmodified sample rows are relabelled on
+//!   construction) and disabled-by-default retention.
 //!   Destination names on update must stay within that operator-
 //!   preconfigured set, and protected references must map to
 //!   preconfigured names: `credential_ref` is `vault:providers/<kind>`
@@ -370,7 +373,9 @@ pub struct LedgerAdminStore {
 fn sample_template() -> TemplateRecord {
     TemplateRecord {
         id: "tpl-deploy".to_owned(),
-        name: "Deploy finished".to_owned(),
+        // Clearly labelled starter content, not real data: operators
+        // edit or replace this sample template as needed.
+        name: "Sample: Deploy finished".to_owned(),
         format: TemplateFormat::Card,
         subject: None,
         body: "Build {{build}} is live in {{environment}}.\nSeverity: {{severity}}".to_owned(),
@@ -381,6 +386,47 @@ fn sample_template() -> TemplateRecord {
         ],
         updated_at: None,
     }
+}
+
+/// Seeds the sample template when the table is empty, and relabels a
+/// pre-existing *unmodified* sample row seeded by an older build (same
+/// id/format/subject/body/variables) so the starter template is clearly
+/// marked as a sample. Edited rows (any field differs) are untouched.
+async fn seed_sample_template(
+    tx: &mut (dyn Transaction<'_> + '_),
+    now_ms: i64,
+    template_count: i64,
+) -> Result<(), AdminStoreError> {
+    let sample = sample_template();
+    let variables_json = serde_json::to_string(&sample.variables).map_err(|_| unavailable())?;
+    if template_count == 0 {
+        tx_exec(
+            tx,
+            "INSERT INTO vs_admin_templates (id, name, format, subject, body, variables_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            bind_opt_text(
+                QueryOptions::new()
+                    .bind_text(sample.id.clone())
+                    .bind_text(sample.name.clone())
+                    .bind_text(sample.format.as_str()),
+                sample.subject.as_deref(),
+            )
+            .bind_text(sample.body.clone())
+            .bind_text(variables_json.clone())
+            .bind_i64(now_ms),
+        )
+        .await?;
+    }
+    tx_exec(
+        tx,
+        "UPDATE vs_admin_templates SET name = ? WHERE id = ? AND name = 'Deploy finished' AND format = 'card' AND subject IS NULL AND body = ? AND variables_json = ?",
+        QueryOptions::new()
+            .bind_text(sample.name.clone())
+            .bind_text(sample.id.clone())
+            .bind_text(sample.body.clone())
+            .bind_text(variables_json),
+    )
+    .await?;
+    Ok(())
 }
 
 fn valid_migration_table(value: &str) -> bool {
@@ -559,26 +605,7 @@ impl LedgerAdminStore {
                 .map(|row| req_i64(row, "c"))
                 .transpose()?
                 .unwrap_or(0);
-            if count == 0 {
-                let sample = sample_template();
-                let variables_json =
-                    serde_json::to_string(&sample.variables).map_err(|_| unavailable())?;
-                tx_exec(
-                    &mut *tx,
-                    "INSERT INTO vs_admin_templates (id, name, format, subject, body, variables_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    bind_opt_text(
-                        QueryOptions::new()
-                            .bind_text(sample.id)
-                            .bind_text(sample.name)
-                            .bind_text(sample.format.as_str()),
-                        sample.subject.as_deref(),
-                    )
-                    .bind_text(sample.body)
-                        .bind_text(variables_json)
-                        .bind_i64(now_ms),
-                )
-                .await?;
-            }
+            seed_sample_template(&mut *tx, now_ms, count).await?;
             Ok(())
         }
         .await;
@@ -1260,11 +1287,12 @@ impl LedgerAdminStore {
         } else {
             Self::scope_destinations(&query.destination_scope)
         };
-        if let Some(names) = &destinations
-            && names.is_empty()
-        {
-            return Ok(Vec::new());
-        }
+        // Actor-OR-destination filtering happens in SQL before
+        // pagination (ledger `own_actor`): with a confined destination
+        // scope (even an empty one) the actor's own records — including
+        // destinationless ones — still match. Unrestricted scopes pass
+        // no own-actor narrowing.
+        let own_actor = destinations.as_ref().map(|_| query.actor_id.clone());
         let rows = self
             .ledger
             .list_audit_events_admin(&AdminAuditListQuery {
@@ -1275,6 +1303,7 @@ impl LedgerAdminStore {
                     .collect(),
                 destinations,
                 actors: None,
+                own_actor,
                 limit: query.window.limit,
                 offset: query.window.offset,
             })
@@ -1477,5 +1506,217 @@ impl AdminStore for LedgerAdminStore {
         query: &'a AdminAuditQuery,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<AuditRecord>, AdminStoreError>> + Send + 'a>> {
         Box::pin(async move { self.list_audit_inner(query).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use vaelsend_ledger::LedgerConfig;
+
+    use super::*;
+
+    fn hook_a() -> DestinationConfig {
+        DestinationConfig::new(
+            "hook-a",
+            "webhook",
+            "http://127.0.0.1:9/hook",
+            BTreeMap::new(),
+        )
+        .unwrap()
+    }
+
+    fn audit_record(
+        actor: &str,
+        action: &str,
+        target: &str,
+        destination: Option<&str>,
+    ) -> AuditRecord {
+        AuditRecord {
+            id: "audit-test".to_owned(),
+            at: SystemTime::now(),
+            actor: actor.to_owned(),
+            role: AdminRole::Admin,
+            action: action.to_owned(),
+            target: target.to_owned(),
+            detail: Some("test action".to_owned()),
+            destination: destination.map(ToOwned::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_scope_includes_own_destinationless_rows_in_sql_before_pagination() {
+        let ledger = Arc::new(
+            Ledger::open_sqlite(":memory:", LedgerConfig::default())
+                .await
+                .unwrap(),
+        );
+        let adapter =
+            LedgerAdminStore::from_ledger_and_destinations(Arc::clone(&ledger), &[hook_a()])
+                .await
+                .unwrap();
+
+        // Older: the empty-allowlist actor's own destinationless row.
+        ledger
+            .append_audit_event(
+                "empty-app",
+                "template_update",
+                None,
+                serde_json::json!({
+                    "admin_action": "template.update",
+                    "target": "tpl-deploy",
+                    "role": "admin",
+                    "detail": "own destinationless row",
+                }),
+            )
+            .await
+            .unwrap();
+        // Newer: another actor's destination-targeted row (via a real
+        // adapter mutation, so the audit row carries a destination).
+        adapter
+            .update_destination(
+                "dest-hook-a",
+                &DestinationUpdate {
+                    name: "hook-a".to_owned(),
+                    kind: DriverKind::Webhook,
+                    provider_id: "prov-webhook".to_owned(),
+                    routing_ref: "vault:destinations/hook-a".to_owned(),
+                    enabled: false,
+                },
+                SystemTime::now(),
+                &audit_record(
+                    "other-app",
+                    "destination.update",
+                    "dest-hook-a",
+                    Some("hook-a"),
+                ),
+            )
+            .await
+            .unwrap();
+
+        // Empty allowlist, limit 1: SQL actor-OR-destination matching
+        // must surface the older own row as the only row on the page
+        // (handler-side filtering alone would return an empty page).
+        let rows = adapter
+            .list_audit(&AdminAuditQuery {
+                window: AdminWindow {
+                    offset: 0,
+                    limit: 1,
+                },
+                admin_wide: false,
+                actor_id: "empty-app".to_owned(),
+                destination_scope: DestinationScope::Only(vec![]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].actor, "empty-app");
+        assert_eq!(rows[0].action, "template.update");
+        assert_eq!(rows[0].destination, None);
+
+        // The other actor sees its destination row, not the
+        // destinationless row from empty-app.
+        let rows = adapter
+            .list_audit(&AdminAuditQuery {
+                window: AdminWindow {
+                    offset: 0,
+                    limit: 10,
+                },
+                admin_wide: false,
+                actor_id: "other-app".to_owned(),
+                destination_scope: DestinationScope::Only(vec!["hook-a".to_owned()]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].actor, "other-app");
+        assert_eq!(rows[0].destination.as_deref(), Some("hook-a"));
+    }
+
+    #[tokio::test]
+    async fn unmodified_sample_template_is_relabelled_on_reconstruction() {
+        let ledger = Arc::new(
+            Ledger::open_sqlite(":memory:", LedgerConfig::default())
+                .await
+                .unwrap(),
+        );
+        let adapter =
+            LedgerAdminStore::from_ledger_and_destinations(Arc::clone(&ledger), &[hook_a()])
+                .await
+                .unwrap();
+        let templates = adapter
+            .list_templates(&AdminWindow {
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(templates[0].name, "Sample: Deploy finished");
+
+        // Simulate a row seeded by the older build (identical content,
+        // old label): reconstruction relabels it.
+        adapter
+            .update_template(
+                "tpl-deploy",
+                &TemplateUpdate {
+                    name: "Deploy finished".to_owned(),
+                    format: TemplateFormat::Card,
+                    subject: None,
+                    body: "Build {{build}} is live in {{environment}}.\nSeverity: {{severity}}"
+                        .to_owned(),
+                    variables: vec![
+                        "build".to_owned(),
+                        "environment".to_owned(),
+                        "severity".to_owned(),
+                    ],
+                },
+                SystemTime::now(),
+                &audit_record("admin-app", "template.update", "tpl-deploy", None),
+            )
+            .await
+            .unwrap();
+        let rebuilt =
+            LedgerAdminStore::from_ledger_and_destinations(Arc::clone(&ledger), &[hook_a()])
+                .await
+                .unwrap();
+        let templates = rebuilt
+            .list_templates(&AdminWindow {
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(templates[0].name, "Sample: Deploy finished");
+
+        // An edited row (body differs) keeps its operator-chosen name.
+        rebuilt
+            .update_template(
+                "tpl-deploy",
+                &TemplateUpdate {
+                    name: "Deploy finished".to_owned(),
+                    format: TemplateFormat::Card,
+                    subject: None,
+                    body: "Edited {{build}}".to_owned(),
+                    variables: vec!["build".to_owned()],
+                },
+                SystemTime::now(),
+                &audit_record("admin-app", "template.update", "tpl-deploy", None),
+            )
+            .await
+            .unwrap();
+        let rebuilt2 =
+            LedgerAdminStore::from_ledger_and_destinations(Arc::clone(&ledger), &[hook_a()])
+                .await
+                .unwrap();
+        let templates = rebuilt2
+            .list_templates(&AdminWindow {
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(templates[0].name, "Deploy finished");
+        assert_eq!(templates[0].body, "Edited {{build}}");
     }
 }

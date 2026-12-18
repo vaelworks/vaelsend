@@ -17,6 +17,7 @@ pub mod auth;
 pub mod config_file;
 pub mod handler;
 pub mod ledger_admin;
+pub mod maintenance;
 pub mod secrets;
 
 pub use admin_store::{
@@ -42,6 +43,10 @@ pub use config_file::{
     parse_config_str_with_resolver,
 };
 pub use ledger_admin::{LedgerAdminStore, LedgerAdminStoreConfig, OperatorDestinationSeed};
+pub use maintenance::{
+    ArchiveReport, Maintenance, MaintenanceConfig, MaintenanceError, MaintenanceReport,
+    MaintenanceSkip, PayloadPruneCounts,
+};
 pub use secrets::{
     CompositeSecretResolver, LocalFileSecretResolver, MAX_SECRET_FILE_BYTES,
     RejectingSecretResolver, SecretReferenceResolver, SecretResolveError, VaelKeepMountResolver,

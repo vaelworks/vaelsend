@@ -29,9 +29,10 @@ use vaelsend_server::{
     AdminAuditQuery, AdminDestinationQuery, AdminProviderQuery, AdminRole, AdminStore,
     AdminStoreError, AdminStoreHandle, AdminWindow, AuditEvent, AuditRecord, AuditSink, AuthConfig,
     AuthenticationFailure, DestinationRecord, DestinationUpdate, HistoryRecord, HistoryStatus,
-    LedgerAdminStore, ProviderRecord, ProviderUpdate, QueueRecord, QueueStatus, RetentionRecord,
-    RetentionUpdate, Role, Scope, ServerConfig, TemplateFormat, TemplateRecord, TemplateUpdate,
-    TimelineRecord, TracingAuditSink, build_router_with_audit_and_admin_store, load_config,
+    LedgerAdminStore, Maintenance, MaintenanceConfig, MaintenanceError, MaintenanceSkip,
+    ProviderRecord, ProviderUpdate, QueueRecord, QueueStatus, RetentionRecord, RetentionUpdate,
+    Role, Scope, ServerConfig, TemplateFormat, TemplateRecord, TemplateUpdate, TimelineRecord,
+    TracingAuditSink, build_router_with_audit_and_admin_store, load_config,
 };
 
 #[derive(Debug, Clone)]
@@ -316,7 +317,7 @@ async fn seed_async_dead_letter(
             &lease.attempt_id,
             &lease.lease_id,
             AttemptOutcome::Rejected {
-                http_status: 503,
+                http_status: 429,
                 retry_after_ms: None,
             },
         )
@@ -3906,7 +3907,7 @@ async fn durable_ledger_admin_store_http_persistence_and_restart() {
         "slack",
         "card",
         AttemptOutcome::Rejected {
-            http_status: 500,
+            http_status: 400,
             retry_after_ms: None,
         },
     )
@@ -3998,7 +3999,7 @@ async fn durable_ledger_admin_store_http_persistence_and_restart() {
         .find(|item| item["id"] == rejected_delivery)
         .expect("rejected history row");
     assert_eq!(hist_b["status"], "rejected");
-    assert_eq!(hist_b["error_code"], "http_5xx");
+    assert_eq!(hist_b["error_code"], "http_4xx");
     let unknown = body["items"]
         .as_array()
         .unwrap()
@@ -4248,5 +4249,320 @@ async fn durable_ledger_admin_store_http_persistence_and_restart() {
 
     ledger.close();
     ledger2.close();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn test_audit_record(action: &str, target: &str) -> AuditRecord {
+    AuditRecord {
+        id: "audit-maint-test".to_owned(),
+        at: SystemTime::now(),
+        actor: "admin-app".to_owned(),
+        role: AdminRole::Admin,
+        action: action.to_owned(),
+        target: target.to_owned(),
+        detail: Some("test action".to_owned()),
+        destination: None,
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // seed -> maintain -> archive -> rerun scenario
+async fn maintenance_prunes_payloads_archives_verifies_and_exact_prunes() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("maintenance-archive");
+    let db_path = dir.join("ledger.sqlite");
+    let day_ms: i64 = 86_400_000;
+    let t0: i64 = 1_700_000_000_000;
+    let clock = LedgerTestClock::new(t0);
+    let ledger = Arc::new(Ledger::open_sqlite(&db_path, clock.config()).await.unwrap());
+
+    let (old_notif, _old_delivery) = seed_sync_delivery(
+        &ledger,
+        &clock,
+        t0,
+        "old-done",
+        b"old-canonical",
+        "hook-a",
+        "webhook",
+        "webhook",
+        AttemptOutcome::Accepted {
+            http_status: 200,
+            provider_id: None,
+        },
+    )
+    .await;
+    let (recent_notif, _recent_delivery) = seed_sync_delivery(
+        &ledger,
+        &clock,
+        t0 + 99 * day_ms,
+        "recent-done",
+        b"recent-canonical",
+        "hook-a",
+        "webhook",
+        "webhook",
+        AttemptOutcome::Accepted {
+            http_status: 200,
+            provider_id: None,
+        },
+    )
+    .await;
+    // Expired async job with no attempt: payload prune dead-letters it.
+    clock.set(t0 + 40 * day_ms);
+    let expired_request = AdmissionRequest::new(
+        "fixture-app",
+        Some("expired-job".to_owned()),
+        b"expired-canonical",
+        None,
+        vec![PlannedDelivery::new("hook-a", "webhook", "webhook").unwrap()],
+    )
+    .unwrap();
+    ledger
+        .admit_async(
+            AsyncAdmission::new(expired_request, b"expired-body".to_vec(), "k1")
+                .unwrap()
+                .expires_at(t0 + 50 * day_ms),
+            &PayloadKey::from_bytes([9u8; 32]),
+        )
+        .await
+        .unwrap();
+    clock.set(t0 + 102 * day_ms);
+
+    let config_path = write_admin_applications_config(&dir, &fixture.base);
+    let config = load_config(&config_path, None).unwrap();
+    let adapter =
+        LedgerAdminStore::from_ledger_and_destinations(Arc::clone(&ledger), &config.destinations)
+            .await
+            .unwrap();
+    // Persisted retention: enable archival with short windows; the
+    // ledger metadata-retention floor (90d) still protects recents.
+    adapter
+        .update_retention(
+            &RetentionUpdate {
+                history_retention_days: 1,
+                audit_retention_days: 1,
+                archive_enabled: true,
+                archive_ref: "vault:archives/test".to_owned(),
+            },
+            SystemTime::now(),
+            &test_audit_record("retention.update", "retention"),
+        )
+        .await
+        .unwrap();
+
+    let archive_dir = dir.join("protected-archive");
+    let maintenance = Maintenance::new(
+        adapter,
+        Arc::clone(&ledger),
+        MaintenanceConfig {
+            enabled: true,
+            prune_payloads_enabled: true,
+            archive_prune_enabled: true,
+            archive_dir: Some(archive_dir.clone()),
+            batch_limit: 100,
+            actor: "maintenance".to_owned(),
+        },
+    )
+    .unwrap();
+
+    let report = maintenance.run_once().await.unwrap();
+    let payload = report.payload_prune.expect("payload prune ran");
+    assert!(payload.payloads_pruned >= 1, "{payload:?}");
+    assert!(payload.deliveries_dead_lettered >= 1, "{payload:?}");
+    let archive = report.archive.expect("archive ran");
+    assert_eq!(archive.notifications, 1, "{archive:?}");
+    assert_eq!(archive.pruned_notifications, Some(1));
+    let file_name = archive.archive_file_name.clone().expect("archive file");
+    assert!(file_name.starts_with("vaelsend-archive-"), "{file_name}");
+    assert!(!file_name.contains('/'));
+
+    let archived_files: Vec<PathBuf> = std::fs::read_dir(&archive_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(archived_files.len(), 1, "{archived_files:?}");
+    assert_eq!(
+        archived_files[0].file_name().unwrap().to_str().unwrap(),
+        file_name
+    );
+
+    // Exact prune deleted only the old notification; recent remains.
+    assert!(ledger.get_notification(&old_notif).await.is_err());
+    assert!(ledger.get_notification(&recent_notif).await.is_ok());
+
+    // Rerun is idempotent: nothing newly eligible, no new file, no error.
+    let second = maintenance.run_once().await.unwrap();
+    assert_eq!(
+        second.archive.as_ref().map(|a| a.notifications),
+        Some(0),
+        "{second:?}"
+    );
+    let archived_files_after: Vec<PathBuf> = std::fs::read_dir(&archive_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(archived_files_after.len(), 1);
+
+    ledger.close();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // leased-protection -> corrupt-archive refusal scenario
+async fn maintenance_never_touches_leased_jobs_and_refuses_corrupt_archives() {
+    let dir = temp_dir("maintenance-safety");
+    let day_ms: i64 = 86_400_000;
+    let t0: i64 = 1_700_000_000_000;
+    let clock = LedgerTestClock::new(t0);
+    let ledger = Arc::new(
+        Ledger::open_sqlite(":memory:", clock.config())
+            .await
+            .unwrap(),
+    );
+
+    // Leased expired async job: payload prune must skip it wholesale.
+    let leased_request = AdmissionRequest::new(
+        "fixture-app",
+        Some("leased-job".to_owned()),
+        b"leased-canonical",
+        None,
+        vec![PlannedDelivery::new("hook-a", "webhook", "webhook").unwrap()],
+    )
+    .unwrap();
+    let leased_admission = ledger
+        .admit_async(
+            AsyncAdmission::new(leased_request, b"leased-body".to_vec(), "k1")
+                .unwrap()
+                .expires_at(t0 + 1_000),
+            &PayloadKey::from_bytes([3u8; 32]),
+        )
+        .await
+        .unwrap();
+    let leased_delivery_id = leased_admission.deliveries[0].id.clone();
+    let _lease = ledger
+        .begin_attempt(&leased_delivery_id, "worker-1", None)
+        .await
+        .unwrap();
+    let (old_notif, _old_delivery) = seed_sync_delivery(
+        &ledger,
+        &clock,
+        t0,
+        "old-done",
+        b"old-canonical",
+        "hook-a",
+        "webhook",
+        "webhook",
+        AttemptOutcome::Accepted {
+            http_status: 200,
+            provider_id: None,
+        },
+    )
+    .await;
+    clock.set(t0 + 100 * day_ms);
+
+    let dest = destination("hook-a", "webhook", "http://127.0.0.1:9/hook".to_owned());
+    let adapter = LedgerAdminStore::from_ledger_and_destinations(Arc::clone(&ledger), &[dest])
+        .await
+        .unwrap();
+    adapter
+        .update_retention(
+            &RetentionUpdate {
+                history_retention_days: 1,
+                audit_retention_days: 1,
+                archive_enabled: true,
+                archive_ref: "vault:archives/test".to_owned(),
+            },
+            SystemTime::now(),
+            &test_audit_record("retention.update", "retention"),
+        )
+        .await
+        .unwrap();
+
+    let archive_dir = dir.join("protected-archive");
+    // Disabled by default: nothing happens at all.
+    let disabled = Maintenance::new(
+        adapter.clone(),
+        Arc::clone(&ledger),
+        MaintenanceConfig {
+            archive_dir: Some(archive_dir.clone()),
+            ..MaintenanceConfig::default()
+        },
+    )
+    .unwrap();
+    let report = disabled.run_once().await.unwrap();
+    assert_eq!(report.skipped, vec![MaintenanceSkip::Disabled]);
+    assert_eq!(report.payload_prune, None);
+
+    // Payload prune enabled but archive prune not: leased job kept,
+    // archive written+verified, nothing deleted.
+    let export_only = Maintenance::new(
+        adapter.clone(),
+        Arc::clone(&ledger),
+        MaintenanceConfig {
+            enabled: true,
+            prune_payloads_enabled: true,
+            archive_prune_enabled: false,
+            archive_dir: Some(archive_dir.clone()),
+            batch_limit: 100,
+            actor: "maintenance".to_owned(),
+        },
+    )
+    .unwrap();
+    let report = export_only.run_once().await.unwrap();
+    assert_eq!(
+        report.payload_prune,
+        Some(vaelsend_server::PayloadPruneCounts {
+            payloads_pruned: 0,
+            deliveries_dead_lettered: 0,
+        }),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .skipped
+            .contains(&MaintenanceSkip::ArchivePruneDisabled)
+    );
+    let leased_after = ledger.get_delivery(&leased_delivery_id).await.unwrap();
+    assert_eq!(leased_after.status, vaelsend_ledger::DeliveryStatus::Leased);
+    let leased_notif = ledger
+        .get_notification(&leased_admission.notification_id)
+        .await
+        .unwrap();
+    assert!(leased_notif.has_payload, "leased payload must be retained");
+    assert!(ledger.get_notification(&old_notif).await.is_ok());
+    let archive_name = report
+        .archive
+        .as_ref()
+        .and_then(|archive| archive.archive_file_name.clone())
+        .expect("archive file written");
+    let archive_path = archive_dir.join(&archive_name);
+    assert!(archive_path.is_file());
+
+    // Corrupt the archive on disk: the next run must refuse to prune
+    // (verify error), leave the ledger untouched, and not overwrite.
+    std::fs::write(&archive_path, b"garbage-not-json").unwrap();
+    let pruning = Maintenance::new(
+        adapter,
+        Arc::clone(&ledger),
+        MaintenanceConfig {
+            enabled: true,
+            prune_payloads_enabled: true,
+            archive_prune_enabled: true,
+            archive_dir: Some(archive_dir.clone()),
+            batch_limit: 100,
+            actor: "maintenance".to_owned(),
+        },
+    )
+    .unwrap();
+    let error = pruning.run_once().await.unwrap_err();
+    assert_eq!(error, MaintenanceError::ArchiveVerify);
+    assert!(ledger.get_notification(&old_notif).await.is_ok());
+    assert_eq!(
+        std::fs::read(&archive_path).unwrap(),
+        b"garbage-not-json".to_vec()
+    );
+
+    ledger.close();
     std::fs::remove_dir_all(&dir).unwrap();
 }

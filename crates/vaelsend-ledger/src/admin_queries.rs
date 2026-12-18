@@ -76,10 +76,17 @@ pub struct AdminDeliveryListQuery {
 pub struct AdminAuditListQuery {
     /// Event types to include (empty returns nothing).
     pub event_types: Vec<String>,
-    /// Destination confinement (`None` = all; `Some(empty)` = none).
+    /// Destination confinement (`None` = all; `Some(empty)` = only the
+    /// `own_actor` side below can match).
     pub destinations: Option<Vec<String>>,
-    /// Actor confinement (`None` = all; `Some(empty)` = none).
+    /// Actor confinement (`None` = all; `Some(empty)` = none). Applied
+    /// as an ordinary AND filter after the own/destination group.
     pub actors: Option<Vec<String>>,
+    /// When `destinations` is `Some`, rows whose actor equals this id
+    /// also match regardless of destination (including destinationless
+    /// rows) — the actor-OR-destination scope is applied in SQL before
+    /// pagination. Ignored when `destinations` is `None` (unrestricted).
+    pub own_actor: Option<String>,
     /// Page size (1–1000).
     pub limit: usize,
     /// Rows to skip (at most 100,000).
@@ -184,8 +191,8 @@ impl crate::Ledger {
         if query.event_types.is_empty() {
             return Ok(Vec::new());
         }
-        if matches!(&query.destinations, Some(d) if d.is_empty())
-            || matches!(&query.actors, Some(a) if a.is_empty())
+        if matches!(query.actors, Some(ref a) if a.is_empty())
+            || (matches!(&query.destinations, Some(d) if d.is_empty()) && query.own_actor.is_none())
         {
             return Ok(Vec::new());
         }
@@ -211,15 +218,39 @@ impl crate::Ledger {
             for event_type in &query.event_types {
                 options = options.bind_text(event_type.clone());
             }
-            if let Some(destinations) = &query.destinations {
-                let _ = write!(
-                    sql,
-                    " AND destination IN ({})",
-                    placeholders(destinations.len())
-                );
-                for destination in destinations {
-                    options = options.bind_text(destination.clone());
+            // Actor-OR-destination scope in SQL (before LIMIT/OFFSET):
+            // own rows match even with an empty destination list or a
+            // NULL destination; other rows must be in the destination
+            // confinement. With unrestricted destinations there is no
+            // own-actor narrowing.
+            match (&query.destinations, &query.own_actor) {
+                (Some(destinations), Some(actor)) => {
+                    if destinations.is_empty() {
+                        let _ = write!(sql, " AND actor = ?");
+                        options = options.bind_text(actor.clone());
+                    } else {
+                        let _ = write!(
+                            sql,
+                            " AND (actor = ? OR destination IN ({}))",
+                            placeholders(destinations.len())
+                        );
+                        options = options.bind_text(actor.clone());
+                        for destination in destinations {
+                            options = options.bind_text(destination.clone());
+                        }
+                    }
                 }
+                (Some(destinations), None) => {
+                    let _ = write!(
+                        sql,
+                        " AND destination IN ({})",
+                        placeholders(destinations.len())
+                    );
+                    for destination in destinations {
+                        options = options.bind_text(destination.clone());
+                    }
+                }
+                (None, _) => {}
             }
             if let Some(actors) = &query.actors {
                 let _ = write!(sql, " AND actor IN ({})", placeholders(actors.len()));
@@ -422,7 +453,7 @@ mod tests {
                 &lease.attempt_id,
                 &lease.lease_id,
                 AttemptOutcome::Rejected {
-                    http_status: 500,
+                    http_status: 429,
                     retry_after_ms: None,
                 },
             )
@@ -481,6 +512,7 @@ mod tests {
                 event_types: vec!["queue_replay".to_owned()],
                 destinations: None,
                 actors: None,
+                own_actor: None,
                 limit: 10,
                 offset: 0,
             })

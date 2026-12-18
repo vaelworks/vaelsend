@@ -154,7 +154,15 @@ No test may contact a live provider or use a real credential.
    that wiring; no separate storage path or competing runtime), and
    admin endpoints fail closed `503` until wired. Session reports the
    *effective* role (restricted admin → `operator`), never privileges
-   from the configured role label alone. Admin responses are
+   from the configured role label alone. Retention maintenance is an
+   opt-in module (`maintenance`, everything off by default, no runtime
+   wiring yet): it reads persisted retention settings first, prunes
+   expired payloads only when explicitly enabled (leased jobs are
+   never touched), archives metadata-only to the operator-selected
+   directory from construction config (never caller paths) via atomic
+   verified write/readback before any exact prune, honours the
+   idempotency minimum age, and never overwrites existing archives.
+   Admin responses are
    `no-store`, cookieless, and CORS-free (same-origin only); the example
    client reads bearer tokens from a file only, never argv.
 7. **Public repo hygiene.** Zero real hostnames, IPs (beyond loopback

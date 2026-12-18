@@ -460,9 +460,11 @@ the ledger's audited dead-letter replay — `unknown` deliveries must be
 reconciled first, never replayed, and sync rows have no payload to
 replay); settings persist in SQLite `vs_admin_*` tables on the shared
 ledger pool (own migration), seeded from the operator's TOML
-destinations (names/kinds only) plus a sample template and
-disabled-by-default retention, with each mutation and its audit record
-committed atomically. Protected references map to preconfigured names
+destinations (names/kinds only) plus one editable sample template
+(`Sample: Deploy finished` — clearly labelled starter content, not real
+data; pre-existing unmodified sample rows are relabelled on
+construction) and disabled-by-default retention, with each mutation and
+its audit record committed atomically. Protected references map to preconfigured names
 (destination names are operator-configured only; credential/routing
 refs are tied to the seeded provider/destination names). Construct it
 from a shared `Ledger` via `LedgerAdminStore::new` /
@@ -474,6 +476,28 @@ endpoints fail closed with `503 admin_store_unavailable`. Enabled-state
 exposed on the adapter for that runtime wiring. Tests exercise the
 contract against both a synthetic in-memory store and the real
 SQLite-backed adapter (including restart persistence).
+
+**Maintenance.** `vaelsend_server::Maintenance` (new `maintenance`
+module) is the bounded, opt-in retention API the runtime branch will
+call at startup and periodically — it owns no scheduler or dispatcher
+and is not wired into the binary yet. Construction takes the shared
+`Ledger`, the `AdminStore` (for persisted retention settings), and a
+`MaintenanceConfig` that disables everything by default: a master
+switch, a separate payload-prune opt-in, and a separate archive-prune
+(deletion) opt-in, plus the operator-selected archive directory (the
+only source of archive paths; per-run callers cannot supply paths) and
+a batch limit (≤1000). A run reads the persisted retention settings
+first (failure aborts before any destructive action), optionally prunes
+expired payloads (the ledger skips notifications with leased
+deliveries, so active jobs never lose payloads), then — when archival
+is enabled in settings and a directory is configured — exports a
+metadata-only archive batch at a cutoff floored by both the persisted
+retention days and the ledger's metadata-retention (idempotency)
+minimum age, writes it under a stable digest-derived name via
+temp-file + fsync + hard-link publish (never overwrites), verifies it
+by bounded readback against its digest, and only then (with the prune
+opt-in) exact-prunes the verified batch. Re-runs are idempotent;
+corrupt pre-existing archives refuse the prune and are left untouched.
 
 Sends are bounded-concurrency but results always follow request order.
 
