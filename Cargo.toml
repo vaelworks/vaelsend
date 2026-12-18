@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "crates/vaelsend-core",
+  "crates/vaelsend-ledger",
   "apps/vaelsend-server",
 ]
 
@@ -24,6 +25,13 @@ missing_errors_doc = "allow"
 
 [workspace.dependencies]
 vaelsend-core = { path = "crates/vaelsend-core" }
+neotales-dbapi = { version = "=0.1.2" }
+neotales-dbapi-sqlite = { version = "=0.1.2" }
+neotales-migration = { version = "=0.1.2" }
+neotales-migration-sqlite = { version = "=0.1.2" }
+sha2 = "0.11"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+getrandom = "0.3"
 # `laravel-rust` is the HTTP server stack (routing, middleware, container,
 # error handling). Handlers are Laravel handlers; the crate re-exports Axum
 # types, but this workspace deliberately does not take a direct `axum`

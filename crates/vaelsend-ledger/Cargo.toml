@@ -1,0 +1,33 @@
+[package]
+name = "vaelsend-ledger"
+description = "VaelSend durable delivery ledger: transactional admission, idempotency, leases, retries, circuits, failover, dead letters, and retention over SQLite via neotales-dbapi."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["notifications", "delivery", "ledger", "sqlite", "idempotency"]
+categories = ["database"]
+
+[lints]
+workspace = true
+
+[dependencies]
+vaelsend-core.workspace = true
+neotales-dbapi.workspace = true
+neotales-dbapi-sqlite.workspace = true
+neotales-migration.workspace = true
+neotales-migration-sqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+vaelsend-core.workspace = true
+serde_json.workspace = true
