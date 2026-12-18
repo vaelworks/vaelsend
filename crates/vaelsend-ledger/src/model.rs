@@ -39,6 +39,10 @@ pub const MAX_LIST_LIMIT: usize = 1_000;
 /// Maximum canonical request bytes accepted for fingerprinting (the
 /// notification wire cap is 16 KiB; this leaves headroom for envelopes).
 pub const MAX_CANONICAL_REQUEST_BYTES: usize = 65_536;
+/// Maximum provider retry-after hold: a definitive rejection asking to
+/// wait longer than this (7 days) dead-letters instead of scheduling an
+/// early retry — the ledger never retries before the indicated time.
+pub const MAX_RETRY_AFTER_HOLD_MS: i64 = 604_800_000;
 
 fn validation(code: &'static str, message: &'static str) -> LedgerError {
     LedgerError::validation(code, message)
@@ -1067,8 +1071,16 @@ pub enum AttemptOutcome {
     Rejected {
         /// HTTP status (300–599; redirects are never followed upstream).
         http_status: u16,
-        /// Optional provider retry-after hint, milliseconds.
+        /// Optional provider retry-after hint, milliseconds. The ledger
+        /// never schedules the next attempt before this delay elapses;
+        /// delays beyond [`MAX_RETRY_AFTER_HOLD_MS`] dead-letter instead
+        /// of being clamped down to an earlier retry.
         retry_after_ms: Option<i64>,
+        /// When true, this rejection must not trigger failover. Set for
+        /// synthetic rejections that never touched the provider (for
+        /// example current-permission/config validation failures), so a
+        /// role/permission failure can never cause a reroute.
+        suppress_failover: bool,
     },
     /// No usable answer arrived; the delivery may or may not have been
     /// received. Ambiguous outcomes are never retried automatically.
@@ -1097,6 +1109,7 @@ impl AttemptOutcome {
                 Some(status) if (300..600).contains(&status) => Self::Rejected {
                     http_status: status,
                     retry_after_ms,
+                    suppress_failover: false,
                 },
                 _ => Self::Unknown {
                     error_code: UnknownErrorCode::Transport,
@@ -1130,6 +1143,7 @@ impl AttemptOutcome {
             Self::Rejected {
                 http_status,
                 retry_after_ms,
+                suppress_failover: _,
             } => {
                 if !(300..600).contains(http_status) {
                     return Err(validation(
@@ -1138,11 +1152,11 @@ impl AttemptOutcome {
                     ));
                 }
                 if let Some(delay) = retry_after_ms
-                    && !(0..=3_600_000).contains(delay)
+                    && *delay < 0
                 {
                     return Err(validation(
                         "invalid_retry_after",
-                        "retry-after must be between 0 and 1 hour",
+                        "retry-after must not be negative",
                     ));
                 }
                 Ok(())

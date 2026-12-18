@@ -370,7 +370,9 @@ deliveries and attempts. A background worker recovers expired leases at
 startup and processes due jobs: it revalidates current actor
 permissions and destination configuration before every send, retries
 definitive rejections (429) with bounded jittered backoff only when
-`retry_enabled`, and fails over only to operator-approved, preflighted
+`retry_enabled` (provider `Retry-After` delta-seconds/HTTP-date values
+captured by core are honoured — never retrying earlier than indicated;
+holds beyond 7 days dead-letter instead of being clamped down), and fails over only to operator-approved, preflighted
 targets when `failover_enabled` — never on ambiguous outcomes (5xx is
 ambiguous by default here: recorded `unknown`, never auto-retried) and
 never to destinations outside the actor's allowlist. Auth audit events
