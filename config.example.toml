@@ -129,3 +129,21 @@ url = "http://127.0.0.1:18081/fail"
 name = "local-slow"
 kind = "webhook"
 url = "http://127.0.0.1:18081/slow"
+
+# Optional durable ledger (disabled by default; see the root README).
+# Uncommenting enables transactional admission + idempotency for the
+# sync endpoint. Async scheduling additionally requires
+# async_enabled + a payload key; retries/failover are separate opt-ins.
+# [storage]
+# enabled = true
+# path = "vaelsend-ledger.sqlite3"
+# async_enabled = false
+# retry_enabled = false
+# failover_enabled = false
+# key_file = "secrets/ledger-payload-key.txt"
+# key_id = "2026-q1"
+# [storage.rates]
+# global_limit = 600
+# app_limit = 120
+# destination_limit = 60
+# destination_window_ms = 60000

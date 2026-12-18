@@ -727,6 +727,7 @@ async fn start_server_with_auth(
         delivery,
         destinations,
         auth,
+        storage: vaelsend_server::StorageConfig::default(),
     };
     start_loaded_server_on(
         listener,

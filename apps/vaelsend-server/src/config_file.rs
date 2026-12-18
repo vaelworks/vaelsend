@@ -35,6 +35,11 @@ use vaelsend_core::{DeliveryConfig, DestinationConfig, validate_destinations};
 pub use crate::auth::Role;
 pub use crate::auth::Scope;
 use crate::auth::{ApplicationIdentity, StoredCredential, parse_expires_at};
+use crate::durable::config::{
+    StorageConfig, apply_rate_overrides, collect_failover, fingerprint_key_from_secret,
+    payload_key_from_secret, validate_storage_key_id,
+};
+use crate::durable::runtime::DurableRuntime;
 use crate::secrets::{CompositeSecretResolver, RejectingSecretResolver, SecretReferenceResolver};
 
 /// Default bind when neither file nor override names one (loopback).
@@ -86,6 +91,8 @@ pub struct ServerConfig {
     pub destinations: Vec<DestinationConfig>,
     /// Caller authentication (`POST /v1/notifications` only).
     pub auth: AuthConfig,
+    /// Durable ledger storage settings (disabled by default).
+    pub storage: StorageConfig,
 }
 
 impl ServerConfig {
@@ -96,12 +103,14 @@ impl ServerConfig {
         delivery: DeliveryConfig,
         destinations: Vec<DestinationConfig>,
         auth: AuthConfig,
+        storage: StorageConfig,
     ) -> Self {
         Self {
             bind,
             delivery,
             destinations,
             auth,
+            storage,
         }
     }
 }
@@ -113,6 +122,7 @@ impl fmt::Debug for ServerConfig {
             .field("delivery", &self.delivery)
             .field("destinations", &self.destinations.len())
             .field("auth", &self.auth)
+            .field("storage", &self.storage)
             .finish()
     }
 }
@@ -130,6 +140,8 @@ struct RawFileConfig {
     delivery: RawDelivery,
     #[serde(default)]
     auth: Option<RawAuth>,
+    #[serde(default)]
+    storage: Option<RawStorage>,
     destinations: Vec<RawDestination>,
 }
 
@@ -140,6 +152,82 @@ struct RawDelivery {
     timeout_ms: Option<u32>,
     #[serde(default)]
     max_concurrency: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStorage {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    async_enabled: Option<bool>,
+    #[serde(default)]
+    retry_enabled: Option<bool>,
+    #[serde(default)]
+    failover_enabled: Option<bool>,
+    #[serde(default)]
+    failover: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    key_file: Option<String>,
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
+    fingerprint_key_file: Option<String>,
+    #[serde(default)]
+    worker_poll_ms: Option<i64>,
+    #[serde(default)]
+    worker_batch: Option<usize>,
+    #[serde(default)]
+    lease_ttl_ms: Option<i64>,
+    #[serde(default)]
+    payload_retention_days: Option<i64>,
+    #[serde(default)]
+    metadata_retention_days: Option<i64>,
+    #[serde(default)]
+    rates: Option<RawRates>,
+    #[serde(default)]
+    retry: Option<RawRetry>,
+    #[serde(default)]
+    circuit: Option<RawCircuit>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRates {
+    #[serde(default)]
+    global_limit: Option<u32>,
+    #[serde(default)]
+    global_window_ms: Option<i64>,
+    #[serde(default)]
+    app_limit: Option<u32>,
+    #[serde(default)]
+    app_window_ms: Option<i64>,
+    #[serde(default)]
+    destination_limit: Option<u32>,
+    #[serde(default)]
+    destination_window_ms: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRetry {
+    #[serde(default)]
+    max_attempts: Option<u32>,
+    #[serde(default)]
+    base_delay_ms: Option<i64>,
+    #[serde(default)]
+    max_delay_ms: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCircuit {
+    #[serde(default)]
+    failure_threshold: Option<u32>,
+    #[serde(default)]
+    open_duration_ms: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -234,8 +322,8 @@ pub fn load_config(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
-    let resolver = CompositeSecretResolver::for_config_dir(base_dir);
-    parse_config_with_resolver(&text, bind_override, &resolver)
+    let resolver = CompositeSecretResolver::for_config_dir(base_dir.clone());
+    parse_config_with_resolver(&text, bind_override, &resolver, Some(&base_dir))
 }
 
 /// Loads configuration from a TOML file, resolving secret references
@@ -251,7 +339,7 @@ pub fn load_config_with_resolver(
     resolver: &dyn SecretReferenceResolver,
 ) -> Result<ServerConfig, ConfigLoadError> {
     let text = read_config_text(path)?;
-    parse_config_with_resolver(&text, bind_override, resolver)
+    parse_config_with_resolver(&text, bind_override, resolver, None)
 }
 
 /// Parses and validates configuration from TOML text.
@@ -264,7 +352,7 @@ pub fn parse_config_str(
     text: &str,
     bind_override: Option<&str>,
 ) -> Result<ServerConfig, ConfigLoadError> {
-    parse_config_with_resolver(text, bind_override, &RejectingSecretResolver)
+    parse_config_with_resolver(text, bind_override, &RejectingSecretResolver, None)
 }
 
 /// Parses configuration from TOML text, resolving secret references
@@ -274,13 +362,14 @@ pub fn parse_config_str_with_resolver(
     bind_override: Option<&str>,
     resolver: &dyn SecretReferenceResolver,
 ) -> Result<ServerConfig, ConfigLoadError> {
-    parse_config_with_resolver(text, bind_override, resolver)
+    parse_config_with_resolver(text, bind_override, resolver, None)
 }
 
 fn parse_config_with_resolver(
     text: &str,
     bind_override: Option<&str>,
     resolver: &dyn SecretReferenceResolver,
+    storage_base_dir: Option<&Path>,
 ) -> Result<ServerConfig, ConfigLoadError> {
     let raw: RawFileConfig =
         toml::from_str(text).map_err(|_| ConfigLoadError::new("config file is not valid TOML"))?;
@@ -303,11 +392,216 @@ fn parse_config_with_resolver(
     validate_destinations(&destinations).map_err(|e| ConfigLoadError::new(&e.to_string()))?;
     let configured: HashSet<&str> = destinations.iter().map(DestinationConfig::name).collect();
     let auth = resolve_auth(raw.auth, resolver, &configured)?;
+    let storage = resolve_storage(raw.storage, resolver, &configured, storage_base_dir)?;
     Ok(ServerConfig {
         bind,
         delivery,
         destinations,
         auth,
+        storage,
+    })
+}
+
+/// Resolves the optional `[storage]` table into validated
+/// [`StorageConfig`]. Absent table = disabled defaults. Any other
+/// storage setting present while `enabled` is not true is a startup
+/// error (fail closed rather than silently ignoring operator intent).
+/// Key files resolve through the same secret resolver as auth secrets;
+/// resolver errors are discarded behind static messages.
+fn resolve_storage(
+    raw: Option<RawStorage>,
+    resolver: &dyn SecretReferenceResolver,
+    configured: &HashSet<&str>,
+    base_dir: Option<&Path>,
+) -> Result<StorageConfig, ConfigLoadError> {
+    let Some(raw) = raw else {
+        return Ok(StorageConfig::default());
+    };
+    let invalid = |message: &'static str| ConfigLoadError::new(message);
+    let any_other_set = raw.path.is_some()
+        || raw.async_enabled.is_some()
+        || raw.retry_enabled.is_some()
+        || raw.failover_enabled.is_some()
+        || raw.failover.is_some()
+        || raw.key_file.is_some()
+        || raw.key_id.is_some()
+        || raw.fingerprint_key_file.is_some()
+        || raw.worker_poll_ms.is_some()
+        || raw.worker_batch.is_some()
+        || raw.lease_ttl_ms.is_some()
+        || raw.payload_retention_days.is_some()
+        || raw.metadata_retention_days.is_some()
+        || raw.rates.is_some()
+        || raw.retry.is_some()
+        || raw.circuit.is_some();
+    if !raw.enabled.unwrap_or(false) {
+        if any_other_set {
+            return Err(invalid("storage settings require enabled = true"));
+        }
+        return Ok(StorageConfig::default());
+    }
+
+    let path_raw = raw
+        .path
+        .as_deref()
+        .ok_or_else(|| invalid("storage path is required when storage is enabled"))?;
+    if path_raw.trim().is_empty() {
+        return Err(invalid("storage path is required when storage is enabled"));
+    }
+    let path = base_dir.map_or_else(
+        || std::path::PathBuf::from(path_raw),
+        |base| DurableRuntime::resolve_storage_path(base, path_raw),
+    );
+
+    let failover_map = raw.failover.clone().unwrap_or_default();
+    for (from, to) in &failover_map {
+        if from == to || !configured.contains(from.as_str()) || !configured.contains(to.as_str()) {
+            return Err(invalid(
+                "storage failover mappings must name distinct configured destinations",
+            ));
+        }
+    }
+
+    let policies = resolve_storage_policies(&raw)?;
+    let rates = policies.rates;
+    let retry_policy = policies.retry_policy;
+    let circuit_policy = policies.circuit_policy;
+    let retention = policies.retention;
+    let async_enabled = raw.async_enabled.unwrap_or(false);
+    let storage_keys = resolve_storage_keys(&raw, resolver, async_enabled)?;
+    let payload_key = storage_keys.payload_key;
+    let payload_key_id = storage_keys.payload_key_id;
+    let fingerprint_key = storage_keys.fingerprint_key;
+
+    let defaults = StorageConfig::default();
+    let config = StorageConfig {
+        enabled: true,
+        path,
+        async_enabled,
+        retry_enabled: raw.retry_enabled.unwrap_or(false),
+        failover_enabled: raw.failover_enabled.unwrap_or(false),
+        failover: collect_failover(&failover_map),
+        rates,
+        retry_policy,
+        circuit_policy,
+        retention,
+        payload_key,
+        payload_key_id,
+        fingerprint_key,
+        worker_poll_ms: raw.worker_poll_ms.unwrap_or(defaults.worker_poll_ms),
+        worker_batch: raw.worker_batch.unwrap_or(defaults.worker_batch),
+        lease_ttl_ms: raw.lease_ttl_ms.unwrap_or(defaults.lease_ttl_ms),
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+/// Resolved `[storage]` policy bundles (rates/retry/circuit/retention).
+struct StoragePolicies {
+    rates: vaelsend_ledger::RateBudgets,
+    retry_policy: vaelsend_ledger::RetryPolicy,
+    circuit_policy: vaelsend_ledger::CircuitPolicy,
+    retention: vaelsend_ledger::RetentionPolicy,
+}
+
+fn resolve_storage_policies(raw: &RawStorage) -> Result<StoragePolicies, ConfigLoadError> {
+    let invalid = |message: &'static str| ConfigLoadError::new(message);
+    let mut rates = vaelsend_ledger::RateBudgets::default();
+    if let Some(rates_raw) = &raw.rates {
+        apply_rate_overrides(
+            &mut rates,
+            rates_raw.global_limit,
+            rates_raw.global_window_ms,
+            rates_raw.app_limit,
+            rates_raw.app_window_ms,
+            rates_raw.destination_limit,
+            rates_raw.destination_window_ms,
+        );
+    }
+    let mut retry_policy = vaelsend_ledger::RetryPolicy::default();
+    if let Some(retry_raw) = &raw.retry {
+        if let Some(max_attempts) = retry_raw.max_attempts {
+            retry_policy.max_attempts = max_attempts;
+        }
+        if let Some(base_delay_ms) = retry_raw.base_delay_ms {
+            retry_policy.base_delay_ms = base_delay_ms;
+        }
+        if let Some(max_delay_ms) = retry_raw.max_delay_ms {
+            retry_policy.max_delay_ms = max_delay_ms;
+        }
+    }
+    let mut circuit_policy = vaelsend_ledger::CircuitPolicy::default();
+    if let Some(circuit_raw) = &raw.circuit {
+        if let Some(failure_threshold) = circuit_raw.failure_threshold {
+            circuit_policy.failure_threshold = failure_threshold;
+        }
+        if let Some(open_duration_ms) = circuit_raw.open_duration_ms {
+            circuit_policy.open_duration_ms = open_duration_ms;
+        }
+    }
+    let days_to_ms = |days: i64| -> Result<i64, ConfigLoadError> {
+        days.checked_mul(86_400_000)
+            .ok_or_else(|| invalid("storage retention is invalid"))
+    };
+    let retention = vaelsend_ledger::RetentionPolicy::new(
+        days_to_ms(raw.metadata_retention_days.unwrap_or(90))?,
+        days_to_ms(raw.payload_retention_days.unwrap_or(7))?,
+    );
+
+    Ok(StoragePolicies {
+        rates,
+        retry_policy,
+        circuit_policy,
+        retention,
+    })
+}
+
+/// Resolved `[storage]` key material (payload + fingerprint).
+struct ResolvedStorageKeys {
+    payload_key: Option<vaelsend_ledger::PayloadKey>,
+    payload_key_id: Option<String>,
+    fingerprint_key: Option<Vec<u8>>,
+}
+
+/// Resolves `[storage]` key files (payload + fingerprint) through the
+/// secret resolver. Returns `(payload_key, payload_key_id, fingerprint_key)`.
+fn resolve_storage_keys(
+    raw: &RawStorage,
+    resolver: &dyn SecretReferenceResolver,
+    async_enabled: bool,
+) -> Result<ResolvedStorageKeys, ConfigLoadError> {
+    let invalid = |message: &'static str| ConfigLoadError::new(message);
+    let (payload_key, payload_key_id) = if async_enabled {
+        let key_file = raw
+            .key_file
+            .as_deref()
+            .ok_or_else(|| invalid("storage async requires a payload key file"))?;
+        let key_id = raw
+            .key_id
+            .as_deref()
+            .ok_or_else(|| invalid("storage async requires a payload key id"))?;
+        validate_storage_key_id(key_id)?;
+        let secret_value = resolve_reference(resolver, key_file, "storage payload key file")?;
+        (
+            Some(payload_key_from_secret(&secret_value)?),
+            Some(key_id.to_owned()),
+        )
+    } else {
+        (None, None)
+    };
+    let fingerprint_key = match &raw.fingerprint_key_file {
+        Some(reference) => {
+            let secret_value =
+                resolve_reference(resolver, reference, "storage fingerprint key file")?;
+            Some(fingerprint_key_from_secret(&secret_value)?)
+        }
+        None => None,
+    };
+
+    Ok(ResolvedStorageKeys {
+        payload_key,
+        payload_key_id,
+        fingerprint_key,
     })
 }
 

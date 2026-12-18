@@ -714,6 +714,24 @@ impl AuthConfig {
         })
     }
 
+    /// Returns the configured application actor for
+    /// `application_id`, when this config is in applications mode and
+    /// names that identity. Legacy-bearer and local-trust modes have no
+    /// named applications and always return `None` — callers that must
+    /// act only as a named application (for example the durable async
+    /// scheduler and its worker revalidation) use this to tell them
+    /// apart without inspecting actor shapes.
+    #[must_use]
+    pub fn actor_for_application(&self, application_id: &str) -> Option<Actor> {
+        match &self.mode {
+            AuthMode::Applications { applications } => applications
+                .iter()
+                .find(|application| application.id == application_id)
+                .map(ApplicationIdentity::actor),
+            AuthMode::LocalTrust | AuthMode::Legacy { .. } => None,
+        }
+    }
+
     /// Whether a credential is configured (legacy bearer or applications
     /// mode), i.e. whether callers must present one.
     #[must_use]

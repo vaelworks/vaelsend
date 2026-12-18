@@ -3705,6 +3705,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vaelsend-core",
+ "vaelsend-ledger",
 ]
 
 [[package]]

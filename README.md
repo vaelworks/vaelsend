@@ -334,9 +334,50 @@ Validation/preflight failure — stable envelope, nothing is sent:
 | `duplicate_destination` | 422 | Same destination name twice |
 | `unknown_destination` | 422 | Name not in the operator config; `destination` names it |
 | `incompatible_destination` | 422 | A destination cannot represent any supplied format (message lists supplied vs supported formats); `destination` names it |
+| `rate_limited` | 429 | Durable mode only: a global/per-app/per-destination budget would overflow; `Retry-After` carries the delay; nothing is stored or sent |
+| `idempotency_conflict` | 409 | Durable mode only: the `Idempotency-Key` was reused with a different request fingerprint |
+| `circuit_open` | 503 | Durable mode only: a destination circuit breaker is open; `Retry-After` carries the delay |
 
 Error messages never contain configured URLs, header values, bearer
 tokens, downstream bodies, or other secrets.
+
+### Durable storage (optional, `[storage]`)
+
+With no `[storage]` table the server behaves exactly as above. With
+`[storage] enabled = true` and `path = "<sqlite-file>"`, admission is
+transactional through `vaelsend-ledger` (SQLite via `neotales-dbapi`):
+the notification, per-destination deliveries, rate-budget charges, and
+audit event commit together before any send, and each send happens
+under a fenced lease (`validate_lease` immediately before network I/O;
+no database transaction is ever held across a send). The sync wire
+format and destination order are unchanged; an optional
+`Idempotency-Key` header (app-scoped) makes retries replay the stored
+result instead of re-sending, and conflicting reuse is a `409`.
+Operator rate budgets (`[storage.rates]`: `global_limit`,
+`app_limit`, `destination_limit`, each with `*_window_ms`; `0` disables)
+reject whole batches with `429` + `Retry-After` before any send.
+
+Two further endpoints exist when storage is enabled (they answer `503`
+otherwise). `POST /v1/notifications/async` schedules an
+encrypted-at-rest job (requires a named application actor with `send`;
+`[storage] async_enabled = true` plus `key_file`/`key_id` resolved at
+startup through the secret resolver) with body
+`{"notification": {...}, "idempotency_key": "...", "scheduled_at_ms"?, "expires_at_ms"?, "failover"?}`;
+per-request failover mappings additionally require the `admin` scope.
+`GET /v1/notifications/{id}` (requires `history` scope; actor-scoped to
+the owning application) returns the notification status plus ordered
+deliveries and attempts. A background worker recovers expired leases at
+startup and processes due jobs: it revalidates current actor
+permissions and destination configuration before every send, retries
+definitive rejections (429) with bounded jittered backoff only when
+`retry_enabled`, and fails over only to operator-approved, preflighted
+targets when `failover_enabled` — never on ambiguous outcomes (5xx is
+ambiguous by default here: recorded `unknown`, never auto-retried) and
+never to destinations outside the actor's allowlist. Auth audit events
+persist into the same ledger (`DurableAuditSink`); the shared runtime
+handle also exposes the ledger for the later durable `AdminStore`
+adapter (no store is wired by the binary yet).
+
 
 ## Configuration
 
@@ -467,6 +508,7 @@ Sends are bounded-concurrency but results always follow request order.
 | Path | What it is |
 |---|---|
 | `crates/vaelsend-core` | Transport-independent domain logic: strict parsing/validation, destination/delivery config validation, per-kind drivers with preference lists, preflight + bounded dispatch. No HTTP server code. |
+| `crates/vaelsend-ledger` | Durable SQLite delivery ledger: transactional admission, idempotency, rate budgets, leases/recovery/reconciliation, bounded retry, circuits, approved failover, dead letters, encrypted async payloads, audit timeline, verified retention. No HTTP or network code. |
 | `apps/vaelsend-server` | The `laravel-rust` application: routing, middleware, container-registered dispatcher, auth config, audit sink, and admin store handle; the `POST /v1/notifications` handler (authentication to an actor and the `send`-scope check before the raw body is read, destination allowlist after strict parsing, before dispatch) and the `/v1/admin` handlers (role+scope authorization, actor-scoped bounded reads, audited replay/edits by named reference, backed by the typed `AdminStore` interface — absent store fails closed); TOML config loading with startup-only secret resolution behind a replaceable resolver (local files and `VaelKeep` mounted references); loopback binary, loopback integration tests, and runnable examples. The workspace takes **no direct `axum` dependency** — handlers are Laravel handlers; `laravel::axum` is only the framework's re-export used for serving and the raw request type. |
 | `config.example.toml` | Sample operator config with fake local fixture endpoints. |
 | `eng/` | Repository gates (see `eng/README.md`). |
@@ -490,7 +532,10 @@ replaceable secret resolvers (including `VaelKeep` mounted references);
 sanitized audit events behind an `AuditSink` ledger interface; and the
 `/v1/admin` API (session, actor-scoped history/queue/config/audit reads,
 authorized replay, named-reference admin edits) behind a typed
-`AdminStore` interface awaiting its durable ledger adapter.
+`AdminStore` interface awaiting its durable ledger adapter, and the
+optional `[storage]` durable runtime (transactional sync admission with
+idempotency, encrypted async scheduling, background worker with bounded
+retries/failover, durable auth audit sink).
 
 Planned channels (each a future driver kind selecting existing variants
 where honest): **email** (SMTP/SES — selects `email`/`html`), **push**

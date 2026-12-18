@@ -19,7 +19,7 @@ vaelsend-ledger = { path = "crates/vaelsend-ledger" } # inside this workspace
 ## How it fits together
 
 ```text
-server (future integration, not in this crate)
+server (apps/vaelsend-server, when [storage] is enabled)
   authenticate app ──► parse_notification (vaelsend-core)
                    ──► Dispatcher::preflight  ──► PlannedDelivery list
                    ──► Ledger::admit_sync / admit_async        (one tx)
@@ -99,7 +99,7 @@ Key invariants, enforced in code and covered by tests:
 
 ## Error codes
 
-`LedgerError::code()` / `http_status()` are stable for the future server
+`LedgerError::code()` / `http_status()` are stable for the server
 adapter: `validation_failed` and friends (422), `idempotency_conflict`
 (409), `rate_limited` (429, with `retry_after_ms`), `circuit_open` (503),
 `not_found` (404), `lease_lost` / `invalid_transition` /
@@ -108,7 +108,7 @@ adapter: `validation_failed` and friends (422), `idempotency_conflict`
 `commit_outcome_unknown` (503). Messages never echo URLs, headers,
 bodies, key material, or database driver text.
 
-## Sync integration (server side, sketched)
+## Sync integration (server side)
 
 Authentication and strict validation stay in the server. The server
 maps its authenticated application identity to `app_id` (1–64 chars,
@@ -117,11 +117,11 @@ matching the server's application-id bound) and its actor to the audit
 server-side before admission — the ledger records the authenticated
 identity, it does not authenticate or authorize. The server
 builds one `PlannedDelivery` per preflighted destination, admits, then
-leases/sends/records per delivery. `Dispatcher` in `vaelsend-core`
-currently sends whole batches; the server-side glue it needs for this
-loop (a per-destination send entry point, or leasing the batch then
-recording each core result) is future server work — the ledger API below
-is the contract it will call.
+leases/sends/records per delivery. The shipped server coordinator
+(`apps/vaelsend-server/src/durable/`) leases the pending subset, sends
+it with one bounded `send_batch`, records each result against its
+fence, and dispatches failovers singly — the loop below is exactly
+that contract.
 
 ```rust,no_run
 use vaelsend_ledger::{
@@ -167,7 +167,7 @@ included) and dispatches nothing new; a different fingerprint is a 409
 conflict. Rate-limit and circuit rejections store no notification, so
 the same key can succeed after `retry_after_ms`.
 
-## Async / scheduled-job integration
+## Async / scheduled-job integration (worker side)
 
 ```rust,no_run
 use vaelsend_ledger::{
@@ -269,10 +269,12 @@ archive pruning.
 
 ## Known gaps (explicit non-goals for this slice)
 
-- **No server integration yet.** This branch adds only the crate plus
-  workspace manifests. The server still needs per-delivery send glue
-  around `Dispatcher`, auth-to-`app_id` mapping, and startup recovery
-  wiring before the sync endpoint uses the ledger.
+- **Server integration is opt-in.** `apps/vaelsend-server` wires this
+  crate when `[storage]` is enabled: transactional sync admission,
+  per-destination leased dispatch (subset preflight against the current
+  `Dispatcher`, no core changes needed), encrypted async scheduling, a
+  background worker with startup recovery, and a durable auth audit
+  sink. Without `[storage]` the server behaves exactly as before.
 - **No KMS/vault client.** Callers resolve the 32-byte payload key and
   the optional fingerprint key themselves; only public labels are stored.
 - **No archive file writer.** `export_archive` returns the verified
