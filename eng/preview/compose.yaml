@@ -12,6 +12,14 @@
 # loopback-bound exactly as its config requires while the proxy can
 # still reach it on loopback. Nothing publishes a host port.
 #
+# Build context (".") is a physically separate, secret-free directory:
+# in this repo it is eng/preview/; on the VM it is the versioned
+# build-<reviewed-revision>/ copy holding only the Dockerfiles,
+# nginx.conf, .dockerignore, staged binaries, and ui-build/. The
+# deny-by-default .dockerignore is the second barrier; protected
+# files (.env, TOML, token/key files) are siblings OUTSIDE that
+# context, referenced by absolute paths via explicit --env-file.
+#
 # Required operator environment (see .env.example; derive, never commit):
 #   VAELSEND_PREVIEW_HOST     vaelsend.<traefik domainApex> via eng/vars
 #   VAELSEND_CONFIG_FILE      path staged by system-admin (contents unread here)

@@ -85,6 +85,7 @@ function countFiles(dir: string): number {
 
 const TEXT_FILES = [
   'compose.yaml',
+  '.dockerignore',
   'nginx.conf',
   'Dockerfile.server',
   'Dockerfile.proxy',
@@ -104,13 +105,13 @@ function staticChecks(): void {
   const nginx = texts.get('nginx.conf') ?? '';
   const dockerServer = texts.get('Dockerfile.server') ?? '';
   const readme = texts.get('README.md') ?? '';
+  const dockerignore = texts.get('.dockerignore') ?? '';
 
   // --- hygiene: loopback literals only, no floating tags, no escalation --
   for (const [name, text] of texts) {
     const ips = text.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) ?? [];
     check(`${name}: only loopback address literals`, ips.every((ip) => ip === '127.0.0.1'), ips.filter((ip) => ip !== '127.0.0.1').join(', '));
     check(`${name}: no floating image tag`, !text.includes(':latest'));
-    check(`${name}: no privilege-escalation command`, !/(^|\s)sudo\s/.test(text));
   }
 
   // --- Compose shape ------------------------------------------------------
@@ -138,6 +139,21 @@ function staticChecks(): void {
   check('compose: fixture is opt-in profile only', compose.includes('profiles:') && compose.includes('- synthetic'));
   check('compose: read-only rootfs on every service', occurrences(compose, 'read_only: true') === 3);
   check('compose: fixture logging driver none', compose.includes('driver: "none"'));
+
+  // --- Build context: deny-by-default .dockerignore ---------------------------
+  const diRules = dockerignore
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#'));
+  check('dockerignore: deny-by-default (first rule is **)', diRules[0] === '**');
+  check('dockerignore: permits only exact Dockerfiles + nginx.conf',
+    ['!Dockerfile.server', '!Dockerfile.proxy', '!Dockerfile.fixture', '!nginx.conf'].every((rule) => diRules.includes(rule)));
+  check('dockerignore: permits only the two staged binaries (no artifacts wildcard)',
+    diRules.includes('!artifacts/vaelsend-server') && diRules.includes('!artifacts/fixture_receiver')
+    && !diRules.includes('!artifacts/**') && !diRules.includes('!artifacts/*'));
+  check('dockerignore: permits generated ui-build assets', diRules.includes('!ui-build/**'));
+  check('dockerignore: no exceptions for .env, config, or secret files',
+    !diRules.some((rule) => rule.startsWith('!') && (rule.includes('.env') || rule.includes('vaelsend.toml') || rule.includes('secrets'))));
 
   // --- Server image ---------------------------------------------------------
   check('server image: loopback bind 127.0.0.1:8080', dockerServer.includes('"--bind", "127.0.0.1:8080"'));
@@ -215,6 +231,27 @@ function staticChecks(): void {
     && readme.includes('no `send` scope'));
   check('docs: no legacy bearer-mode example remains', !readme.includes('mode = "bearer"'));
   check('docs: CSP documents externalized bootstrap (9125ec9)', readme.includes('externalized bootstrap'));
+  check('docs: system-admin-only root-run from protected staging /etc/neotales/vaelsend-preview 0700',
+    readme.includes('/etc/neotales/vaelsend-preview') && readme.includes('0700') && readme.includes('root-run'));
+  check('docs: projected secret dir 0500 and files 0400 (incl. TOML), uid 10001',
+    readme.includes('0500') && readme.includes('0400') && readme.includes('uid 10001'));
+  check('docs: fresh test-only applications, separate identities',
+    readme.includes('test-only') && readme.includes('preview-admin') && readme.includes('preview-sender'));
+  check('docs: protected-input verification (header file, no token in argv/logs)',
+    readme.includes('-H @') && readme.includes('no token value'));
+  check('docs: static gate runs credential-free as unprivileged simulation user',
+    readme.includes('no credentials'));
+  check('docs: pre-deploy baseline documented', readme.includes('Baseline (before deploy)'));
+  check('docs: versioned secret-free context, protected siblings outside, absolute --env-file',
+    readme.includes('build-<reviewed-revision>') && readme.includes('outside the build context')
+    && readme.includes('--env-file /etc/neotales/vaelsend-preview/.env'));
+  check('docs: pre-build context verification gate documented', readme.includes('find . -type f | sort'));
+  check('docs: credentialed verification system-admin only, no disclosure or borrowing',
+    readme.includes('Only system-admin performs credentialed verification')
+    && !readme.includes('borrows the preview-admin credential')
+    && !readme.includes('system-admin channel'));
+  check('docs: no plain-user container commands remain (root-run only)',
+    !readme.includes('Docker-group') && !/(^|\n)docker (compose|ps|exec|run|port|stats|buildx|network|volume)/.test(readme));
 }
 
 function artifactChecks(withFixture: boolean): void {

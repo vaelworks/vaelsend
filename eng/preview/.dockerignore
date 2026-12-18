@@ -1,0 +1,22 @@
+# Deny-by-default build context for eng/preview (Compose context: .).
+#
+# ONLY the exact files an image build needs may enter the context:
+# the three Dockerfiles, nginx.conf, the two staged prebuilt binaries,
+# and the generated static UI assets. Everything else — a filled .env,
+# operator config, secret files, docs, tooling, arbitrary artifacts —
+# is excluded.
+#
+# Exclusion is not the only barrier: on the VM, protected files also
+# live OUTSIDE this context directory entirely (see README protected
+# staging layout), so even a damaged .dockerignore cannot send them.
+
+**
+!Dockerfile.server
+!Dockerfile.proxy
+!Dockerfile.fixture
+!nginx.conf
+!artifacts
+!artifacts/vaelsend-server
+!artifacts/fixture_receiver
+!ui-build
+!ui-build/**
