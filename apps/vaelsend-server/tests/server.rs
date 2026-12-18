@@ -12,17 +12,22 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vaelsend_core::{
-    DeliveryConfig, DestinationConfig, Dispatcher, Notification, NotificationFormat, Severity,
+    DeliveryConfig, DestinationConfig, Dispatcher, DriverKind, Notification, NotificationFormat,
+    Severity,
 };
 use vaelsend_server::{
-    AuditEvent, AuditSink, AuthConfig, AuthenticationFailure, Role, Scope, ServerConfig,
-    TracingAuditSink, build_router_with_audit, load_config,
+    AdminAuditQuery, AdminDestinationQuery, AdminProviderQuery, AdminRole, AdminStore,
+    AdminStoreError, AdminStoreHandle, AdminWindow, AuditEvent, AuditRecord, AuditSink, AuthConfig,
+    AuthenticationFailure, DestinationRecord, DestinationUpdate, HistoryRecord, HistoryStatus,
+    ProviderRecord, ProviderUpdate, QueueRecord, QueueStatus, RetentionRecord, RetentionUpdate,
+    Role, Scope, ServerConfig, TemplateFormat, TemplateRecord, TemplateUpdate, TimelineRecord,
+    TracingAuditSink, build_router_with_audit_and_admin_store, load_config,
 };
 
 #[derive(Debug, Clone)]
@@ -195,6 +200,517 @@ impl AuditSink for CaptureSink {
     }
 }
 
+fn at_secs(secs: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+fn windowed<T: Clone>(items: Vec<T>, window: &AdminWindow) -> Vec<T> {
+    items
+        .into_iter()
+        .skip(window.offset)
+        .take(window.limit)
+        .collect()
+}
+
+/// Synthetic in-memory `AdminStore` for tests only (the production code
+/// ships no implementation; see `admin_store` docs). Seeds are entirely
+/// synthetic names/references/timestamps.
+struct SyntheticAdminStore {
+    history: Mutex<Vec<HistoryRecord>>,
+    queue: Mutex<Vec<QueueRecord>>,
+    providers: Mutex<Vec<ProviderRecord>>,
+    destinations: Mutex<Vec<DestinationRecord>>,
+    templates: Mutex<Vec<TemplateRecord>>,
+    retention: Mutex<RetentionRecord>,
+    audit: Mutex<Vec<AuditRecord>>,
+}
+
+impl SyntheticAdminStore {
+    #[allow(clippy::too_many_lines)] // one synthetic seed dataset
+    fn seeded() -> Arc<Self> {
+        let timeline = |base: u64, outcome: &str, detail: &str| {
+            vec![
+                TimelineRecord {
+                    at: at_secs(base),
+                    event: "queued".to_owned(),
+                    detail: Some("Validated and accepted for delivery".to_owned()),
+                },
+                TimelineRecord {
+                    at: at_secs(base + 1),
+                    event: "sent".to_owned(),
+                    detail: Some("Handed to the destination driver".to_owned()),
+                },
+                TimelineRecord {
+                    at: at_secs(base + 2),
+                    event: outcome.to_owned(),
+                    detail: Some(detail.to_owned()),
+                },
+            ]
+        };
+        Arc::new(Self {
+            history: Mutex::new(vec![
+                HistoryRecord {
+                    id: "hist-a1".to_owned(),
+                    created_at: at_secs(1_700_000_200),
+                    destination: "hook-a".to_owned(),
+                    destination_kind: DriverKind::Webhook,
+                    title: "Deploy A".to_owned(),
+                    severity: Severity::Warning,
+                    status: HistoryStatus::Rejected,
+                    selected_format: "text".to_owned(),
+                    http_status: Some(500),
+                    error_code: Some("downstream_5xx".to_owned()),
+                    tags: vec!["ci".to_owned()],
+                    attempts: 1,
+                    timeline: timeline(1_700_000_200, "rejected", "Destination answered non-2xx"),
+                },
+                HistoryRecord {
+                    id: "hist-a2".to_owned(),
+                    created_at: at_secs(1_700_000_300),
+                    destination: "hook-a".to_owned(),
+                    destination_kind: DriverKind::Webhook,
+                    title: "Deploy A2".to_owned(),
+                    severity: Severity::Info,
+                    status: HistoryStatus::Accepted,
+                    selected_format: "text".to_owned(),
+                    http_status: Some(200),
+                    error_code: None,
+                    tags: vec!["ci".to_owned(), "prod".to_owned()],
+                    attempts: 1,
+                    timeline: timeline(1_700_000_300, "accepted", "Destination answered 2xx"),
+                },
+                HistoryRecord {
+                    id: "hist-b".to_owned(),
+                    created_at: at_secs(1_700_000_250),
+                    destination: "hook-b".to_owned(),
+                    destination_kind: DriverKind::Slack,
+                    title: "Deploy B".to_owned(),
+                    severity: Severity::Error,
+                    status: HistoryStatus::Unknown,
+                    selected_format: "card".to_owned(),
+                    http_status: None,
+                    error_code: Some("timeout".to_owned()),
+                    tags: vec![],
+                    attempts: 1,
+                    timeline: timeline(1_700_000_250, "timeout", "Timed out"),
+                },
+                HistoryRecord {
+                    id: "hist-c".to_owned(),
+                    created_at: at_secs(1_700_000_100),
+                    destination: "hook-c".to_owned(),
+                    destination_kind: DriverKind::Teams,
+                    title: "Deploy C".to_owned(),
+                    severity: Severity::Info,
+                    status: HistoryStatus::Queued,
+                    selected_format: "card".to_owned(),
+                    http_status: None,
+                    error_code: None,
+                    tags: vec![],
+                    attempts: 0,
+                    timeline: vec![TimelineRecord {
+                        at: at_secs(1_700_000_100),
+                        event: "queued".to_owned(),
+                        detail: None,
+                    }],
+                },
+            ]),
+            queue: Mutex::new(vec![
+                QueueRecord {
+                    id: "queue-a".to_owned(),
+                    destination: "hook-a".to_owned(),
+                    destination_kind: DriverKind::Webhook,
+                    title: "Queued A".to_owned(),
+                    severity: Severity::Info,
+                    enqueued_at: at_secs(1_700_000_200),
+                    attempts: 0,
+                    next_retry_at: None,
+                    status: QueueStatus::Queued,
+                    error_code: None,
+                },
+                QueueRecord {
+                    id: "queue-b".to_owned(),
+                    destination: "hook-b".to_owned(),
+                    destination_kind: DriverKind::Slack,
+                    title: "Retrying B".to_owned(),
+                    severity: Severity::Warning,
+                    enqueued_at: at_secs(1_700_000_210),
+                    attempts: 2,
+                    next_retry_at: Some(at_secs(1_700_000_400)),
+                    status: QueueStatus::Retrying,
+                    error_code: Some("timeout".to_owned()),
+                },
+                QueueRecord {
+                    id: "queue-c".to_owned(),
+                    destination: "hook-c".to_owned(),
+                    destination_kind: DriverKind::Teams,
+                    title: "Held C".to_owned(),
+                    severity: Severity::Critical,
+                    enqueued_at: at_secs(1_700_000_220),
+                    attempts: 3,
+                    next_retry_at: None,
+                    status: QueueStatus::Held,
+                    error_code: Some("downstream_5xx".to_owned()),
+                },
+            ]),
+            providers: Mutex::new(vec![
+                ProviderRecord {
+                    id: "prov-a".to_owned(),
+                    name: "Provider A".to_owned(),
+                    kind: DriverKind::Webhook,
+                    credential_ref: "vault:providers/a".to_owned(),
+                    enabled: true,
+                    updated_at: Some(at_secs(1_700_000_050)),
+                },
+                ProviderRecord {
+                    id: "prov-b".to_owned(),
+                    name: "Provider B".to_owned(),
+                    kind: DriverKind::Slack,
+                    credential_ref: "vault:providers/b".to_owned(),
+                    enabled: true,
+                    updated_at: Some(at_secs(1_700_000_060)),
+                },
+                ProviderRecord {
+                    id: "prov-c".to_owned(),
+                    name: "Provider C".to_owned(),
+                    kind: DriverKind::Discord,
+                    credential_ref: "vault:providers/c".to_owned(),
+                    enabled: false,
+                    updated_at: None,
+                },
+            ]),
+            destinations: Mutex::new(vec![
+                DestinationRecord {
+                    id: "dest-hook-a".to_owned(),
+                    name: "hook-a".to_owned(),
+                    kind: DriverKind::Webhook,
+                    provider_id: "prov-a".to_owned(),
+                    routing_ref: "vault:destinations/hook-a".to_owned(),
+                    enabled: true,
+                    updated_at: Some(at_secs(1_700_000_050)),
+                },
+                DestinationRecord {
+                    id: "dest-hook-b".to_owned(),
+                    name: "hook-b".to_owned(),
+                    kind: DriverKind::Slack,
+                    provider_id: "prov-b".to_owned(),
+                    routing_ref: "vault:destinations/hook-b".to_owned(),
+                    enabled: true,
+                    updated_at: Some(at_secs(1_700_000_060)),
+                },
+                DestinationRecord {
+                    id: "dest-hook-c".to_owned(),
+                    name: "hook-c".to_owned(),
+                    kind: DriverKind::Teams,
+                    provider_id: "prov-c".to_owned(),
+                    routing_ref: "vault:destinations/hook-c".to_owned(),
+                    enabled: false,
+                    updated_at: None,
+                },
+            ]),
+            templates: Mutex::new(vec![
+                TemplateRecord {
+                    id: "tpl-one".to_owned(),
+                    name: "Deploy".to_owned(),
+                    format: TemplateFormat::Card,
+                    subject: None,
+                    body: "Build {{build}}".to_owned(),
+                    variables: vec!["build".to_owned()],
+                    updated_at: Some(at_secs(1_700_000_050)),
+                },
+                TemplateRecord {
+                    id: "tpl-two".to_owned(),
+                    name: "Incident".to_owned(),
+                    format: TemplateFormat::Markdown,
+                    subject: Some("[{{severity}}] {{title}}".to_owned()),
+                    body: "{{title}}: {{body}}".to_owned(),
+                    variables: vec!["title".to_owned(), "body".to_owned(), "severity".to_owned()],
+                    updated_at: None,
+                },
+            ]),
+            retention: Mutex::new(RetentionRecord {
+                history_retention_days: 30,
+                audit_retention_days: 180,
+                archive_enabled: true,
+                archive_ref: "vault:archives/test".to_owned(),
+                updated_at: Some(at_secs(1_700_000_050)),
+            }),
+            audit: Mutex::new(vec![
+                AuditRecord {
+                    id: "audit-seed-ops".to_owned(),
+                    at: at_secs(1_700_000_300),
+                    actor: "operator-app".to_owned(),
+                    role: AdminRole::Operator,
+                    action: "template.update".to_owned(),
+                    target: "tpl-one".to_owned(),
+                    detail: Some("Template revised".to_owned()),
+                    destination: None,
+                },
+                AuditRecord {
+                    id: "audit-seed-viewer".to_owned(),
+                    at: at_secs(1_700_000_400),
+                    actor: "viewer-app".to_owned(),
+                    role: AdminRole::Viewer,
+                    action: "queue.replay".to_owned(),
+                    target: "queue-a".to_owned(),
+                    detail: Some("Manual replay confirmed by operator".to_owned()),
+                    destination: Some("hook-a".to_owned()),
+                },
+                AuditRecord {
+                    id: "audit-seed-admin".to_owned(),
+                    at: at_secs(1_700_000_500),
+                    actor: "admin-app".to_owned(),
+                    role: AdminRole::Admin,
+                    action: "destination.update".to_owned(),
+                    target: "dest-hook-b".to_owned(),
+                    detail: Some("Routing reference rotated".to_owned()),
+                    destination: Some("hook-b".to_owned()),
+                },
+            ]),
+        })
+    }
+}
+
+impl AdminStore for SyntheticAdminStore {
+    fn list_history(
+        &self,
+        query: &AdminDestinationQuery,
+    ) -> Result<Vec<HistoryRecord>, AdminStoreError> {
+        let mut records: Vec<HistoryRecord> = self
+            .history
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| query.scope.allows(&record.destination))
+            .cloned()
+            .collect();
+        records.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        Ok(windowed(records, &query.window))
+    }
+
+    fn list_queue(
+        &self,
+        query: &AdminDestinationQuery,
+    ) -> Result<Vec<QueueRecord>, AdminStoreError> {
+        let records = self
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| query.scope.allows(&record.destination))
+            .cloned()
+            .collect();
+        Ok(windowed(records, &query.window))
+    }
+
+    fn queue_item(&self, id: &str) -> Result<Option<QueueRecord>, AdminStoreError> {
+        Ok(self
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|record| record.id == id)
+            .cloned())
+    }
+
+    fn replay_queue_item(
+        &self,
+        id: &str,
+        at: SystemTime,
+        audit: &AuditRecord,
+    ) -> Result<QueueRecord, AdminStoreError> {
+        let mut queue = self.queue.lock().unwrap();
+        let Some(record) = queue.iter_mut().find(|record| record.id == id) else {
+            return Err(AdminStoreError::not_found());
+        };
+        record.status = QueueStatus::Queued;
+        record.attempts = 0;
+        record.next_retry_at = None;
+        record.error_code = None;
+        record.enqueued_at = at;
+        let snapshot = record.clone();
+        drop(queue);
+        self.audit.lock().unwrap().push(audit.clone());
+        Ok(snapshot)
+    }
+
+    fn list_providers(
+        &self,
+        query: &AdminProviderQuery,
+    ) -> Result<Vec<ProviderRecord>, AdminStoreError> {
+        let destinations = self.destinations.lock().unwrap();
+        let visible: Vec<String> = destinations
+            .iter()
+            .filter(|record| query.scope.allows(&record.name))
+            .map(|record| record.provider_id.clone())
+            .collect();
+        let records = self
+            .providers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                matches!(query.scope, vaelsend_server::DestinationScope::All)
+                    || visible.contains(&record.id)
+            })
+            .cloned()
+            .collect();
+        Ok(windowed(records, &query.window))
+    }
+
+    fn provider_item(&self, id: &str) -> Result<Option<ProviderRecord>, AdminStoreError> {
+        Ok(self
+            .providers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|record| record.id == id)
+            .cloned())
+    }
+
+    fn update_provider(
+        &self,
+        id: &str,
+        update: &ProviderUpdate,
+        at: SystemTime,
+        audit: &AuditRecord,
+    ) -> Result<ProviderRecord, AdminStoreError> {
+        let mut providers = self.providers.lock().unwrap();
+        let Some(record) = providers.iter_mut().find(|record| record.id == id) else {
+            return Err(AdminStoreError::not_found());
+        };
+        record.name.clone_from(&update.name);
+        record.kind = update.kind;
+        record.credential_ref.clone_from(&update.credential_ref);
+        record.enabled = update.enabled;
+        record.updated_at = Some(at);
+        let snapshot = record.clone();
+        drop(providers);
+        self.audit.lock().unwrap().push(audit.clone());
+        Ok(snapshot)
+    }
+
+    fn list_destinations(
+        &self,
+        query: &AdminDestinationQuery,
+    ) -> Result<Vec<DestinationRecord>, AdminStoreError> {
+        let records = self
+            .destinations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| query.scope.allows(&record.name))
+            .cloned()
+            .collect();
+        Ok(windowed(records, &query.window))
+    }
+
+    fn update_destination(
+        &self,
+        id: &str,
+        update: &DestinationUpdate,
+        at: SystemTime,
+        audit: &AuditRecord,
+    ) -> Result<DestinationRecord, AdminStoreError> {
+        if self.provider_item(&update.provider_id)?.is_none() {
+            return Err(AdminStoreError::invalid("provider_id"));
+        }
+        let mut destinations = self.destinations.lock().unwrap();
+        if destinations
+            .iter()
+            .any(|record| record.id != id && record.name == update.name)
+        {
+            return Err(AdminStoreError::conflict());
+        }
+        let Some(record) = destinations.iter_mut().find(|record| record.id == id) else {
+            return Err(AdminStoreError::not_found());
+        };
+        record.name.clone_from(&update.name);
+        record.kind = update.kind;
+        record.provider_id.clone_from(&update.provider_id);
+        record.routing_ref.clone_from(&update.routing_ref);
+        record.enabled = update.enabled;
+        record.updated_at = Some(at);
+        let snapshot = record.clone();
+        drop(destinations);
+        self.audit.lock().unwrap().push(audit.clone());
+        Ok(snapshot)
+    }
+
+    fn list_templates(&self, window: &AdminWindow) -> Result<Vec<TemplateRecord>, AdminStoreError> {
+        Ok(windowed(self.templates.lock().unwrap().clone(), window))
+    }
+
+    fn update_template(
+        &self,
+        id: &str,
+        update: &TemplateUpdate,
+        at: SystemTime,
+        audit: &AuditRecord,
+    ) -> Result<TemplateRecord, AdminStoreError> {
+        let mut templates = self.templates.lock().unwrap();
+        let Some(record) = templates.iter_mut().find(|record| record.id == id) else {
+            return Err(AdminStoreError::not_found());
+        };
+        record.name.clone_from(&update.name);
+        record.format = update.format;
+        record.subject.clone_from(&update.subject);
+        record.body.clone_from(&update.body);
+        record.variables.clone_from(&update.variables);
+        record.updated_at = Some(at);
+        let snapshot = record.clone();
+        drop(templates);
+        self.audit.lock().unwrap().push(audit.clone());
+        Ok(snapshot)
+    }
+
+    fn retention(&self) -> Result<RetentionRecord, AdminStoreError> {
+        Ok(self.retention.lock().unwrap().clone())
+    }
+
+    fn update_retention(
+        &self,
+        update: &RetentionUpdate,
+        at: SystemTime,
+        audit: &AuditRecord,
+    ) -> Result<RetentionRecord, AdminStoreError> {
+        let mut retention = self.retention.lock().unwrap();
+        retention.history_retention_days = update.history_retention_days;
+        retention.audit_retention_days = update.audit_retention_days;
+        retention.archive_enabled = update.archive_enabled;
+        retention.archive_ref.clone_from(&update.archive_ref);
+        retention.updated_at = Some(at);
+        let snapshot = retention.clone();
+        drop(retention);
+        self.audit.lock().unwrap().push(audit.clone());
+        Ok(snapshot)
+    }
+
+    fn list_audit(&self, query: &AdminAuditQuery) -> Result<Vec<AuditRecord>, AdminStoreError> {
+        let mut records: Vec<AuditRecord> = self
+            .audit
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                query.admin_wide
+                    || record.actor == query.actor_id
+                    || record
+                        .destination
+                        .as_deref()
+                        .is_some_and(|destination| query.destination_scope.allows(destination))
+            })
+            .cloned()
+            .collect();
+        records.sort_by(|left, right| right.at.cmp(&left.at).then_with(|| right.id.cmp(&left.id)));
+        Ok(windowed(records, &query.window))
+    }
+}
+
 async fn start_server(destinations: Vec<DestinationConfig>, delivery: DeliveryConfig) -> String {
     start_server_with_auth(destinations, delivery, AuthConfig::local_trust()).await
 }
@@ -212,7 +728,14 @@ async fn start_server_with_auth(
         destinations,
         auth,
     };
-    start_loaded_server_on(listener, bind, config, Arc::new(TracingAuditSink)).await
+    start_loaded_server_on(
+        listener,
+        bind,
+        config,
+        Arc::new(TracingAuditSink),
+        AdminStoreHandle::absent(),
+    )
+    .await
 }
 
 /// Serves an already-loaded [`ServerConfig`] on an ephemeral loopback
@@ -220,13 +743,36 @@ async fn start_server_with_auth(
 async fn start_loaded_server(config: ServerConfig) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bind: SocketAddr = listener.local_addr().unwrap();
-    start_loaded_server_on(listener, bind, config, Arc::new(TracingAuditSink)).await
+    start_loaded_server_on(
+        listener,
+        bind,
+        config,
+        Arc::new(TracingAuditSink),
+        AdminStoreHandle::absent(),
+    )
+    .await
 }
 
 async fn start_loaded_server_with_audit(config: ServerConfig, sink: Arc<CaptureSink>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bind: SocketAddr = listener.local_addr().unwrap();
-    start_loaded_server_on(listener, bind, config, sink).await
+    start_loaded_server_on(listener, bind, config, sink, AdminStoreHandle::absent()).await
+}
+
+async fn start_loaded_server_with_admin_store(
+    config: ServerConfig,
+    store: Arc<SyntheticAdminStore>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind: SocketAddr = listener.local_addr().unwrap();
+    start_loaded_server_on(
+        listener,
+        bind,
+        config,
+        Arc::new(TracingAuditSink),
+        AdminStoreHandle::from_shared(store),
+    )
+    .await
 }
 
 async fn start_loaded_server_on(
@@ -234,10 +780,11 @@ async fn start_loaded_server_on(
     bind: SocketAddr,
     mut config: ServerConfig,
     sink: Arc<dyn AuditSink>,
+    store: AdminStoreHandle,
 ) -> String {
     let base = format!("http://{bind}");
     config.bind = bind;
-    let router = build_router_with_audit(config, sink).unwrap();
+    let router = build_router_with_audit_and_admin_store(config, sink, store).unwrap();
     tokio::spawn(async move {
         let _ = laravel::axum::serve(listener, router).await;
     });
@@ -356,6 +903,174 @@ async fn post_json_with_authorization(
         authorization,
     )
     .await
+}
+
+type HeaderList = Vec<(String, String)>;
+
+fn collect_headers(response: &reqwest::Response) -> HeaderList {
+    response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn header_value<'a>(headers: &'a HeaderList, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+async fn admin_get(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    authorization: Option<&str>,
+) -> (u16, Value, HeaderList) {
+    let mut request = client.get(format!("{base}{path}"));
+    if let Some(value) = authorization {
+        request = request.header("authorization", value);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let headers = collect_headers(&response);
+    let text = response.text().await.unwrap();
+    let value: Value =
+        serde_json::from_str(&text).unwrap_or_else(|_| panic!("response was not JSON: {text}"));
+    (status, value, headers)
+}
+
+async fn admin_put(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: &str,
+    content_type: &str,
+) -> (u16, Value, HeaderList) {
+    let mut request = client
+        .put(format!("{base}{path}"))
+        .header("content-type", content_type);
+    if let Some(value) = authorization {
+        request = request.header("authorization", value);
+    }
+    let response = request.body(body.to_owned()).send().await.unwrap();
+    let status = response.status().as_u16();
+    let headers = collect_headers(&response);
+    let text = response.text().await.unwrap();
+    let value: Value =
+        serde_json::from_str(&text).unwrap_or_else(|_| panic!("response was not JSON: {text}"));
+    (status, value, headers)
+}
+
+async fn admin_replay(
+    client: &reqwest::Client,
+    base: &str,
+    id: &str,
+    authorization: Option<&str>,
+) -> (u16, Value, HeaderList) {
+    let mut request = client.post(format!("{base}/v1/admin/queue/{id}/replay"));
+    if let Some(value) = authorization {
+        request = request.header("authorization", value);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let headers = collect_headers(&response);
+    let text = response.text().await.unwrap();
+    let value: Value =
+        serde_json::from_str(&text).unwrap_or_else(|_| panic!("response was not JSON: {text}"));
+    (status, value, headers)
+}
+
+/// Writes the applications-mode config used by the admin tests and
+/// returns its path. Applications: viewer-app (viewer, hook-a),
+/// operator-app (operator, hook-a), admin-app (admin, hook-b),
+/// restricted-app (admin role, history scope only, hook-b), sender-app
+/// (sender, hook-a). Notification destinations hook-a/b/c point at the
+/// fixture at `/ok/admin-<name>`.
+fn write_admin_applications_config(dir: &Path, fixture_base: &str) -> PathBuf {
+    for (file, token) in [
+        ("viewer.txt", "token-viewer-synthetic"),
+        ("operator.txt", "token-operator-synthetic"),
+        ("admin.txt", "token-admin-synthetic"),
+        ("restricted.txt", "token-restricted-synthetic"),
+        ("sender.txt", "token-sender-synthetic"),
+    ] {
+        write_file(dir, &format!("conf/{file}"), &format!("{token}\n"));
+    }
+    let text = format!(
+        r#"
+[auth]
+mode = "applications"
+
+[[auth.applications]]
+id = "viewer-app"
+role = "viewer"
+destinations = ["hook-a"]
+
+[[auth.applications.credentials]]
+token_file = "viewer.txt"
+
+[[auth.applications]]
+id = "operator-app"
+role = "operator"
+destinations = ["hook-a"]
+
+[[auth.applications.credentials]]
+token_file = "operator.txt"
+
+[[auth.applications]]
+id = "admin-app"
+role = "admin"
+destinations = ["hook-b"]
+
+[[auth.applications.credentials]]
+token_file = "admin.txt"
+
+[[auth.applications]]
+id = "restricted-app"
+role = "admin"
+scopes = ["history"]
+destinations = ["hook-b"]
+
+[[auth.applications.credentials]]
+token_file = "restricted.txt"
+
+[[auth.applications]]
+id = "sender-app"
+role = "sender"
+destinations = ["hook-a"]
+
+[[auth.applications.credentials]]
+token_file = "sender.txt"
+
+[[destinations]]
+name = "hook-a"
+kind = "webhook"
+url = "{fixture_base}/ok/admin-a"
+
+[[destinations]]
+name = "hook-b"
+kind = "slack"
+url = "{fixture_base}/ok/admin-b"
+
+[[destinations]]
+name = "hook-c"
+kind = "teams"
+url = "{fixture_base}/ok/admin-c"
+"#
+    );
+    write_file(dir, "conf/vaelsend.toml", &text)
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
 }
 
 /// Sends one raw HTTP POST over TCP, with caller-chosen `Authorization`
@@ -2071,5 +2786,767 @@ url = "{}/ok/mounted"
     assert_eq!(status, 401);
 
     assert_eq!(fixture.count(), 3);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one sequential multi-actor read scenario
+async fn admin_session_and_reads_are_role_scope_and_destination_scoped() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("admin-reads");
+    let config_path = write_admin_applications_config(&dir, &fixture.base);
+    let base = start_loaded_server_with_admin_store(
+        load_config(&config_path, None).unwrap(),
+        SyntheticAdminStore::seeded(),
+    )
+    .await;
+    let client = client();
+    let viewer = bearer("token-viewer-synthetic");
+    let operator = bearer("token-operator-synthetic");
+    let admin = bearer("token-admin-synthetic");
+    let restricted = bearer("token-restricted-synthetic");
+    let sender = bearer("token-sender-synthetic");
+    let uniform_401 =
+        json!({"error": {"code": "unauthorized", "message": "Invalid or missing bearer token."}});
+    let uniform_403 =
+        json!({"error": {"code": "forbidden", "message": "This role cannot perform that action."}});
+
+    // Session resolves named identities; senders are not admin actors.
+    let (status, body, headers) =
+        admin_get(&client, &base, "/v1/admin/session", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"actor": "viewer-app", "role": "viewer"}));
+    assert_eq!(header_value(&headers, "cache-control"), Some("no-store"));
+    assert_eq!(header_value(&headers, "set-cookie"), None);
+    assert_eq!(header_value(&headers, "access-control-allow-origin"), None);
+
+    let (status, body, headers) = admin_get(&client, &base, "/v1/admin/session", None).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body, uniform_401);
+    assert_eq!(header_value(&headers, "www-authenticate"), Some("Bearer"));
+
+    for denied in [&sender, &bearer("token-wrong-synthetic")] {
+        let (status, body, _) = admin_get(&client, &base, "/v1/admin/session", Some(denied)).await;
+        if denied == &sender {
+            assert_eq!(status, 403, "{body}");
+            assert_eq!(body, uniform_403);
+        } else {
+            assert_eq!(status, 401, "{body}");
+            assert_eq!(body, uniform_401);
+        }
+    }
+
+    // CORS preflight gets no permissive grant (same-origin only).
+    let response = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/v1/admin/session"))
+        .header("origin", "http://evil.example")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await
+        .unwrap();
+    // Axum auto-answers OPTIONS for a GET route, but with no CORS
+    // grant headers a browser preflight still fails closed.
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none()
+    );
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    // Viewer reads are confined to hook-a across history/queue/
+    // destinations/providers; templates/retention are global config.
+    let (status, body, headers) =
+        admin_get(&client, &base, "/v1/admin/history", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(header_value(&headers, "cache-control"), Some("no-store"));
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["id"], "hist-a2", "newest first: {body}");
+    assert_eq!(items[0]["destination"], "hook-a");
+    assert_eq!(items[0]["destination_kind"], "webhook");
+    assert_eq!(items[0]["created_at"], "2023-11-14T22:18:20Z");
+    assert_eq!(items[0]["http_status"], 200);
+    assert!(items[0].get("error_code").is_none(), "{body}");
+    assert_eq!(items[0]["timeline"][2]["event"], "accepted");
+    assert_eq!(items[1]["id"], "hist-a1");
+    assert_eq!(items[1]["error_code"], "downstream_5xx");
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/queue", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["id"], "queue-a");
+
+    let (status, body, _) =
+        admin_get(&client, &base, "/v1/admin/destinations", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["name"], "hook-a");
+    assert_eq!(body["items"][0]["provider_id"], "prov-a");
+    assert!(!body.to_string().contains("http://"), "{body}");
+    assert!(!body.to_string().contains("127.0.0.1"), "{body}");
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/providers", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["id"], "prov-a");
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/templates", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/retention", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["history_retention_days"], 30);
+    assert_eq!(body["archive_ref"], "vault:archives/test");
+
+    // Viewer audit: own actions + hook-a-targeted records only.
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/audit", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    let audit_ids: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(audit_ids, ["audit-seed-viewer"], "{body}");
+
+    // Operator is likewise allowlist-scoped; the admin (role+scope)
+    // reads wide; the scope-restricted admin role does not.
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/history", Some(&operator)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/history", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 4);
+    assert_eq!(body["items"][0]["id"], "hist-a2");
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/audit", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 3);
+    assert_eq!(body["items"][0]["id"], "audit-seed-admin", "newest first");
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/history", Some(&restricted)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["destination"], "hook-b");
+
+    // Bounded reads: limit/offset and strict query validation.
+    let (status, body, _) =
+        admin_get(&client, &base, "/v1/admin/history?limit=2", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    let (status, body, _) = admin_get(
+        &client,
+        &base,
+        "/v1/admin/history?limit=2&offset=3",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    for path in [
+        "/v1/admin/history?limit=0",
+        "/v1/admin/history?limit=501",
+        "/v1/admin/history?bogus=1",
+        "/v1/admin/history?limit=1&limit=2",
+    ] {
+        let (status, body, _) = admin_get(&client, &base, path, Some(&admin)).await;
+        assert_eq!(status, 400, "{path} -> {body}");
+        assert_eq!(error_code(&body), "validation_failed");
+    }
+
+    // Sender-class actors cannot read at all.
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/history", Some(&sender)).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body, uniform_403);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn admin_replay_requires_operator_role_and_destination_authorization() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("admin-replay");
+    let config_path = write_admin_applications_config(&dir, &fixture.base);
+    let base = start_loaded_server_with_admin_store(
+        load_config(&config_path, None).unwrap(),
+        SyntheticAdminStore::seeded(),
+    )
+    .await;
+    let client = client();
+    let viewer = bearer("token-viewer-synthetic");
+    let operator = bearer("token-operator-synthetic");
+    let admin = bearer("token-admin-synthetic");
+    let sender = bearer("token-sender-synthetic");
+
+    // Operator replays an allowlisted item: 202 with the queued shape.
+    let (status, body, headers) = admin_replay(&client, &base, "queue-a", Some(&operator)).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["queue_id"], "queue-a");
+    assert_eq!(body["status"], "queued");
+    assert!(body["enqueued_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(header_value(&headers, "cache-control"), Some("no-store"));
+
+    // Operator cannot replay outside its allowlist; queue-b untouched.
+    let (status, body, _) = admin_replay(&client, &base, "queue-b", Some(&operator)).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(error_code(&body), "forbidden");
+
+    // Viewer and sender cannot replay at all.
+    for token in [&viewer, &sender] {
+        let (status, body, _) = admin_replay(&client, &base, "queue-a", Some(token)).await;
+        assert_eq!(status, 403, "{body}");
+    }
+    // Unauthenticated replay is the uniform admin 401.
+    let (status, body, headers) = admin_replay(&client, &base, "queue-a", None).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(
+        body,
+        json!({"error": {"code": "unauthorized", "message": "Invalid or missing bearer token."}})
+    );
+    assert_eq!(header_value(&headers, "www-authenticate"), Some("Bearer"));
+
+    // Unknown queue id (authorized actor) is a typed 404.
+    let (status, body, _) = admin_replay(&client, &base, "queue-x", Some(&operator)).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(error_code(&body), "not_found");
+
+    // Admin-wide view: queue-b still retrying (attempts preserved),
+    // queue-a reset by the replay, and the replay audit record leads.
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/queue", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    let queue_b = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "queue-b")
+        .unwrap()
+        .clone();
+    assert_eq!(queue_b["status"], "retrying");
+    assert_eq!(queue_b["attempts"], 2);
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/audit", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    let newest = &body["items"][0];
+    assert_eq!(newest["action"], "queue.replay");
+    assert_eq!(newest["actor"], "operator-app");
+    assert_eq!(newest["role"], "operator");
+    assert_eq!(newest["target"], "queue-a");
+    assert_eq!(newest["detail"], "Manual replay confirmed by operator");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // sequential edit/validation scenario
+async fn admin_edits_require_admin_role_and_scope_and_are_audited() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("admin-edits");
+    let config_path = write_admin_applications_config(&dir, &fixture.base);
+    let base = start_loaded_server_with_admin_store(
+        load_config(&config_path, None).unwrap(),
+        SyntheticAdminStore::seeded(),
+    )
+    .await;
+    let client = client();
+    let operator = bearer("token-operator-synthetic");
+    let admin = bearer("token-admin-synthetic");
+    let restricted = bearer("token-restricted-synthetic");
+
+    // Provider update by a full admin succeeds and stamps updated_at.
+    let provider_body = json!({
+        "name": "Provider A renamed",
+        "kind": "webhook",
+        "credential_ref": "vault:providers/a2",
+        "enabled": false
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-a",
+        Some(&admin),
+        &provider_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["id"], "prov-a");
+    assert_eq!(body["name"], "Provider A renamed");
+    assert_eq!(body["credential_ref"], "vault:providers/a2");
+    assert_eq!(body["enabled"], false);
+    assert!(body["updated_at"].as_str().unwrap().ends_with('Z'));
+
+    // Operator (no admin role/scope) is refused before the body is even
+    // parsed (an invalid body still gets 403, not 400).
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-a",
+        Some(&operator),
+        "{not json",
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+
+    // Restricted admin role (no admin scope) is likewise refused.
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-a",
+        Some(&restricted),
+        &provider_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+
+    // Unknown id is a typed 404.
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-x",
+        Some(&admin),
+        &provider_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(error_code(&body), "not_found");
+
+    // Named references only: URLs and secret-looking values are 400s
+    // that echo neither the value nor any secret.
+    for bad_ref in [
+        "https://hooks.example.com/synthetic-secret-path",
+        "Bearer synthetic-token-value",
+        "sk_live_syntheticvalue",
+        "vault:../outside",
+    ] {
+        let bad_body = json!({
+            "name": "Provider A",
+            "kind": "webhook",
+            "credential_ref": bad_ref,
+            "enabled": true
+        })
+        .to_string();
+        let (status, body, _) = admin_put(
+            &client,
+            &base,
+            "/v1/admin/providers/prov-a",
+            Some(&admin),
+            &bad_body,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, 400, "{bad_ref} -> {body}");
+        assert_eq!(error_code(&body), "validation_failed");
+        assert_eq!(body["error"]["field"], "credential_ref");
+        let rendered = body.to_string();
+        assert!(!rendered.contains(bad_ref), "{rendered}");
+        assert!(!rendered.contains("hooks.example.com"), "{rendered}");
+    }
+
+    // Strict JSON: duplicates, unknown fields, explicit nulls,
+    // oversized bodies.
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-a",
+        Some(&admin),
+        r#"{"name":"a","name":"b","kind":"webhook","credential_ref":"vault:x/y","enabled":true}"#,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(error_code(&body), "invalid_json");
+
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-a",
+        Some(&admin),
+        r#"{"name":"a","kind":"webhook","credential_ref":"vault:x/y","enabled":true,"bogus":1}"#,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "bogus");
+
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-a",
+        Some(&admin),
+        r#"{"name":"a","kind":"webhook","credential_ref":"vault:x/y","enabled":null}"#,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "enabled");
+
+    let huge = format!(
+        r#"{{"name":"{}","kind":"webhook","credential_ref":"vault:x/y","enabled":true}}"#,
+        "x".repeat(70_000)
+    );
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-a",
+        Some(&admin),
+        &huge,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 413, "{body}");
+    assert_eq!(error_code(&body), "payload_too_large");
+
+    // Destination update: happy path, then provider-existence and
+    // name validation.
+    let dest_body = json!({
+        "name": "hook-a",
+        "kind": "webhook",
+        "provider_id": "prov-b",
+        "routing_ref": "vault:destinations/hook-a2",
+        "enabled": true
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-a",
+        Some(&admin),
+        &dest_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["provider_id"], "prov-b");
+    assert_eq!(body["routing_ref"], "vault:destinations/hook-a2");
+
+    let bad_provider = json!({
+        "name": "hook-a",
+        "kind": "webhook",
+        "provider_id": "prov-missing",
+        "routing_ref": "vault:destinations/hook-a",
+        "enabled": true
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-a",
+        Some(&admin),
+        &bad_provider,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "provider_id");
+
+    let bad_name = json!({
+        "name": "Bad Name",
+        "kind": "webhook",
+        "provider_id": "prov-a",
+        "routing_ref": "vault:destinations/hook-a",
+        "enabled": true
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-a",
+        Some(&admin),
+        &bad_name,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "name");
+
+    // Template edits: valid replace (subject dropped), then variable
+    // mismatch, unbalanced placeholders, and script content refused.
+    let template_body = json!({
+        "name": "Deploy v2",
+        "format": "card",
+        "body": "Build {{build}} is live",
+        "variables": ["build"]
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/templates/tpl-one",
+        Some(&admin),
+        &template_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["name"], "Deploy v2");
+    assert!(body.get("subject").is_none(), "{body}");
+
+    for (raw, field) in [
+        (
+            json!({"name":"T","format":"card","body":"Hi {{title}}","variables":["other"]}).to_string(),
+            "variables",
+        ),
+        (
+            json!({"name":"T","format":"card","body":"Hi {{title","variables":["title"]}).to_string(),
+            "body",
+        ),
+        (
+            json!({"name":"T","format":"message","body":"<script>alert(1)</script>","variables":[]}).to_string(),
+            "body",
+        ),
+    ] {
+        let (status, body, _) = admin_put(
+            &client,
+            &base,
+            "/v1/admin/templates/tpl-one",
+            Some(&admin),
+            &raw,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, 400, "{raw} -> {body}");
+        assert_eq!(body["error"]["field"], field, "{raw} -> {body}");
+    }
+
+    // Retention edits: valid replace, then reference/range validation.
+    let retention_body = json!({
+        "history_retention_days": 45,
+        "audit_retention_days": 365,
+        "archive_enabled": false,
+        "archive_ref": ""
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/retention",
+        Some(&admin),
+        &retention_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["history_retention_days"], 45);
+    assert_eq!(body["archive_enabled"], false);
+
+    let bad_retention = json!({
+        "history_retention_days": 45,
+        "audit_retention_days": 365,
+        "archive_enabled": true,
+        "archive_ref": "https://archive.example.com/secret"
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/retention",
+        Some(&admin),
+        &bad_retention,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "archive_ref");
+
+    // Every successful mutation above is in the audit trail (newest
+    // first) with actor/role/action/target and no secret material.
+    let (status, body, _) =
+        admin_get(&client, &base, "/v1/admin/audit?limit=6", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    let actions: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["action"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "provider.update",
+        "destination.update",
+        "template.update",
+        "retention.update",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "{actions:?} missing {expected}"
+        );
+    }
+    assert_eq!(body["items"][0]["actor"], "admin-app");
+    assert_eq!(body["items"][0]["role"], "admin");
+    let rendered = body.to_string();
+    for secret in ["hooks.example.com", "synthetic-token", "127.0.0.1"] {
+        assert!(!rendered.contains(secret), "{rendered}");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn admin_endpoints_fail_closed_without_a_store() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("admin-no-store");
+    let config_path = write_admin_applications_config(&dir, &fixture.base);
+    // Default assembly: no AdminStore wired.
+    let base = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    let client = client();
+    let viewer = bearer("token-viewer-synthetic");
+    let admin = bearer("token-admin-synthetic");
+    let sender = bearer("token-sender-synthetic");
+
+    for (path, token) in [
+        ("/v1/admin/session", Some(viewer.as_str())),
+        ("/v1/admin/history", Some(viewer.as_str())),
+        ("/v1/admin/providers", Some(viewer.as_str())),
+    ] {
+        let (status, body, headers) = admin_get(&client, &base, path, token).await;
+        assert_eq!(status, 503, "{path} -> {body}");
+        assert_eq!(error_code(&body), "admin_store_unavailable");
+        assert_eq!(header_value(&headers, "cache-control"), Some("no-store"));
+    }
+    let body = json!({
+        "name": "Provider A",
+        "kind": "webhook",
+        "credential_ref": "vault:providers/a",
+        "enabled": true
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-a",
+        Some(&admin),
+        &body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 503, "{body}");
+
+    // Ordering still holds: unauthenticated is 401, sender-class is 403.
+    let (status, _, _) = admin_get(&client, &base, "/v1/admin/session", None).await;
+    assert_eq!(status, 401);
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/session", Some(&sender)).await;
+    assert_eq!(status, 403, "{body}");
+
+    // Notifications are unaffected by the absent admin store.
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &json!({"title": "t", "body": "b", "destinations": ["hook-a"]}),
+        Some(&sender),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_bearer_and_local_trust_cannot_administer() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("admin-legacy-local");
+    write_file(&dir, "conf/legacy-token.txt", "token-legacy-synthetic\n");
+    let legacy_config = format!(
+        r#"
+[auth]
+mode = "bearer"
+token_file = "legacy-token.txt"
+
+[[destinations]]
+name = "hook-a"
+kind = "webhook"
+url = "{}/ok/admin-legacy"
+"#,
+        fixture.base
+    );
+    let legacy_path = write_file(&dir, "conf/legacy.toml", &legacy_config);
+    let legacy_base = start_loaded_server_with_admin_store(
+        load_config(&legacy_path, None).unwrap(),
+        SyntheticAdminStore::seeded(),
+    )
+    .await;
+    let client = client();
+    let legacy = bearer("token-legacy-synthetic");
+
+    for path in [
+        "/v1/admin/session",
+        "/v1/admin/history",
+        "/v1/admin/providers",
+    ] {
+        let (status, body, _) = admin_get(&client, &legacy_base, path, Some(&legacy)).await;
+        assert_eq!(status, 403, "{path} -> {body}");
+        assert_eq!(error_code(&body), "forbidden");
+    }
+    let (status, body, _) = admin_replay(&client, &legacy_base, "queue-a", Some(&legacy)).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body, _) = admin_put(
+        &client,
+        &legacy_base,
+        "/v1/admin/providers/prov-a",
+        Some(&legacy),
+        r#"{"name":"x","kind":"webhook","credential_ref":"vault:x/y","enabled":true}"#,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+
+    // …but the legacy token still sends notifications.
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &legacy_base,
+        &json!({"title": "t", "body": "b", "destinations": ["hook-a"]}),
+        Some(&legacy),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted");
+
+    // Local trust: no header needed to send, and no admin access either.
+    let local_config = format!(
+        r#"
+[[destinations]]
+name = "hook-a"
+kind = "webhook"
+url = "{}/ok/admin-local"
+"#,
+        fixture.base
+    );
+    let local_path = write_file(&dir, "conf/local.toml", &local_config);
+    let local_base = start_loaded_server_with_admin_store(
+        load_config(&local_path, None).unwrap(),
+        SyntheticAdminStore::seeded(),
+    )
+    .await;
+    let (status, body, _) = admin_get(&client, &local_base, "/v1/admin/session", None).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body, _) = admin_get(&client, &local_base, "/v1/admin/history", None).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &local_base,
+        &json!({"title": "t", "body": "b", "destinations": ["hook-a"]}),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -18,6 +18,8 @@ const USAGE: &str = "usage: vaelsend-server [--config PATH] [--bind IP:PORT]
 Routes:
   POST /v1/notifications   validate and fan out one notification batch
   GET  /up                 health check
+  /v1/admin/*              admin API (503 until a durable AdminStore
+                           adapter is wired; see the library builders)
 
 Config: --config PATH, else $VAELSEND_CONFIG, else ./vaelsend.toml if
 present, else ./config.example.toml. --bind / $VAELSEND_BIND override

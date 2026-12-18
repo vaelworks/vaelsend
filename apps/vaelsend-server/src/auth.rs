@@ -129,9 +129,9 @@ impl Eq for BearerToken {}
 pub enum Scope {
     /// Call `POST /v1/notifications`.
     Send,
-    /// Read notification history (future endpoints).
+    /// Read admin data (history, queue, audit, configuration views).
     History,
-    /// Call administration endpoints (future endpoints).
+    /// Edit admin configuration endpoints (with the `admin` role).
     Admin,
 }
 
@@ -207,6 +207,64 @@ impl Role {
             Self::Operator => &[Scope::Send, Scope::History],
             Self::Admin => &[Scope::Send, Scope::History, Scope::Admin],
         }
+    }
+}
+
+/// The admin-console role of an actor (`viewer` reads, `operator`
+/// replays, `admin` edits), mirroring the admin API contract. The
+/// sender role has no admin role: sender-class actors (including legacy
+/// bearer and local trust) can never administer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AdminRole {
+    /// Reads admin data (with the `history` scope); cannot replay or edit.
+    Viewer,
+    /// Reads and may replay queue items for authorized destinations.
+    Operator,
+    /// Reads, replays, and edits configuration (with the `admin` scope).
+    Admin,
+}
+
+impl AdminRole {
+    /// Parses an admin role value (exact lowercase).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "viewer" => Some(Self::Viewer),
+            "operator" => Some(Self::Operator),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+
+    /// Returns the stable wire name of this admin role.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Whether this role ranks at least `minimum`
+    /// (`viewer` < `operator` < `admin`).
+    #[must_use]
+    pub const fn at_least(self, minimum: Self) -> bool {
+        (self as u8) >= (minimum as u8)
+    }
+
+    /// Whether this role may replay queue items (operator and above;
+    /// destination authorization still applies per item).
+    #[must_use]
+    pub const fn can_replay(self) -> bool {
+        self.at_least(Self::Operator)
+    }
+
+    /// Whether this role may edit configuration (admin only; the
+    /// `admin` scope is additionally required server-side).
+    #[must_use]
+    pub const fn can_edit(self) -> bool {
+        self.at_least(Self::Admin)
     }
 }
 
@@ -297,6 +355,19 @@ impl Actor {
     #[must_use]
     pub const fn role(&self) -> Role {
         self.role
+    }
+
+    /// Returns the actor's admin-console role, or `None` for
+    /// sender-class actors (sender role, legacy bearer, local trust),
+    /// which can never administer.
+    #[must_use]
+    pub const fn admin_role(&self) -> Option<AdminRole> {
+        match self.role {
+            Role::Viewer => Some(AdminRole::Viewer),
+            Role::Operator => Some(AdminRole::Operator),
+            Role::Admin => Some(AdminRole::Admin),
+            Role::Sender => None,
+        }
     }
 
     /// Returns the actor's effective scopes, in canonical order.

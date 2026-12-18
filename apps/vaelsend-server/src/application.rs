@@ -29,6 +29,8 @@ use laravel::http::middleware::{
 };
 use vaelsend_core::Dispatcher;
 
+use crate::admin;
+use crate::admin_store::{AdminStore, AdminStoreHandle};
 use crate::audit::{AuditSink, AuditSinkHandle, TracingAuditSink};
 use crate::config_file::ServerConfig;
 use crate::handler;
@@ -54,6 +56,41 @@ pub fn build_application(
 pub fn build_application_with_audit(
     config: ServerConfig,
     audit_sink: Arc<dyn AuditSink>,
+) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
+    build_application_inner(config, audit_sink, AdminStoreHandle::absent())
+}
+
+/// Builds the Laravel application for `config` with a wired
+/// [`AdminStore`] (the durable-ledger adapter handoff point) and the
+/// default tracing audit sink. Without a store (see
+/// [`build_application`]) every `/v1/admin` endpoint fails closed with
+/// `503` after authentication/authorization.
+pub fn build_application_with_admin_store(
+    config: ServerConfig,
+    admin_store: Arc<dyn AdminStore>,
+) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
+    build_application_with_audit_and_admin_store(
+        config,
+        Arc::new(TracingAuditSink),
+        AdminStoreHandle::from_shared(admin_store),
+    )
+}
+
+/// Builds the Laravel application for `config` with both an audit sink
+/// and an [`AdminStore`] wired. See [`build_application_with_audit`]
+/// and [`build_application_with_admin_store`].
+pub fn build_application_with_audit_and_admin_store(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+    admin_store: AdminStoreHandle,
+) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
+    build_application_inner(config, audit_sink, admin_store)
+}
+
+fn build_application_inner(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+    admin_store: AdminStoreHandle,
 ) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
     let bind = config.bind;
     let app_url = format!("http://{bind}");
@@ -85,11 +122,25 @@ pub fn build_application_with_audit(
             services.instance(dispatcher);
             services.instance(auth);
             services.instance(audit_for_services);
+            services.instance(admin_store);
         })
         .with_routing(|routing, _config| {
             routing.health("/up");
             routing.routes(|route| {
                 route.post("/v1/notifications", handler::create);
+                route.get("/v1/admin/session", admin::session);
+                route.get("/v1/admin/history", admin::history);
+                route.get("/v1/admin/queue", admin::queue);
+                route.get("/v1/admin/providers", admin::providers);
+                route.get("/v1/admin/destinations", admin::destinations);
+                route.get("/v1/admin/templates", admin::templates);
+                route.get("/v1/admin/retention", admin::retention);
+                route.get("/v1/admin/audit", admin::audit_list);
+                route.post("/v1/admin/queue/{id}/replay", admin::replay_queue_item);
+                route.put("/v1/admin/providers/{id}", admin::update_provider);
+                route.put("/v1/admin/destinations/{id}", admin::update_destination);
+                route.put("/v1/admin/templates/{id}", admin::update_template);
+                route.put("/v1/admin/retention", admin::update_retention);
             });
         })
         .create();
@@ -123,4 +174,35 @@ pub fn build_router_with_audit(
     audit_sink: Arc<dyn AuditSink>,
 ) -> Result<AxumRouter, Box<dyn std::error::Error + Send + Sync>> {
     Ok(build_application_with_audit(config, audit_sink)?.into_router())
+}
+
+/// Builds the full HTTP router for `config` with a wired
+/// [`AdminStore`]. See [`build_application_with_admin_store`].
+///
+/// # Errors
+/// Returns an error when the application cannot be built; see
+/// [`build_application_with_admin_store`].
+pub fn build_router_with_admin_store(
+    config: ServerConfig,
+    admin_store: Arc<dyn AdminStore>,
+) -> Result<AxumRouter, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(build_application_with_admin_store(config, admin_store)?.into_router())
+}
+
+/// Builds the full HTTP router for `config` with both an audit sink and
+/// an [`AdminStore`] wired. See
+/// [`build_application_with_audit_and_admin_store`].
+///
+/// # Errors
+/// Returns an error when the application cannot be built; see
+/// [`build_application_with_audit_and_admin_store`].
+pub fn build_router_with_audit_and_admin_store(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+    admin_store: AdminStoreHandle,
+) -> Result<AxumRouter, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(
+        build_application_with_audit_and_admin_store(config, audit_sink, admin_store)?
+            .into_router(),
+    )
 }

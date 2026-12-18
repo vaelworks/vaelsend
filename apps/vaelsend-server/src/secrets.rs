@@ -27,8 +27,22 @@
 //! reference is a startup error, and neither resolver errors nor the
 //! config layer's errors ever contain the reference, a path, or file
 //! contents.
+//!
+//! Opening is FIFO-safe on Unix: files are opened with
+//! `O_RDONLY|O_NONBLOCK` (via `OpenOptionsExt::custom_flags`) and the
+//! *opened handle's* metadata must prove a regular file before anything
+//! is read, so a FIFO/device/directory at a secret path is rejected
+//! promptly instead of blocking forever in `open(2)`. (On non-Unix
+//! targets `File::open` is used as-is; the metadata-before-read check
+//! still applies, but the open itself follows that platform's blocking
+//! behaviour for special files — the supported deployment target is
+//! Unix/Linux.) Mounted references additionally enforce containment:
+//! the canonicalized target must stay under the canonicalized mount
+//! root, and the opened file itself is revalidated against the mount
+//! before it is read (see [`VaelKeepMountResolver`]).
 
 use std::fmt;
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -78,14 +92,61 @@ pub trait SecretReferenceResolver: Send + Sync {
     fn resolve_secret(&self, reference: &str) -> Result<String, SecretResolveError>;
 }
 
+/// `O_NONBLOCK` flag values for the Unix open path (Linux/Android use
+/// `0o4000`; macOS and the BSDs use `0x0004`). Other Unix targets have
+/// no entry here and fail to compile rather than silently falling back
+/// to a blocking open.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const SECRET_OPEN_FLAGS: i32 = 0x0004;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SECRET_OPEN_FLAGS: i32 = 0o4000;
+
+/// Opens a secret file without ever blocking on a FIFO: on Unix the
+/// open uses `O_NONBLOCK` (see the module docs), so the caller can
+/// inspect the opened handle and reject non-regular files before
+/// reading. On non-Unix targets this is a plain `File::open`.
+fn open_secret_file(path: &Path) -> Result<File, SecretResolveError> {
+    let invalid = SecretResolveError::new("secret file cannot be read");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(SECRET_OPEN_FLAGS)
+            .open(path)
+            .map_err(|_| invalid)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|_| invalid)
+    }
+}
+
 /// Reads one bounded secret file (see the module docs for the rules).
 ///
 /// # Errors
 /// Returns a static, secret-free error for a missing, non-regular,
 /// oversized, non-UTF-8, empty, or control-character-bearing file.
 pub fn read_bounded_secret_file(path: &Path) -> Result<String, SecretResolveError> {
+    let file = open_secret_file(path)?;
+    read_open_secret_file(file)
+}
+
+/// Applies the bounded-file rules to an already-opened handle: its
+/// metadata must prove a regular file within the size bound before any
+/// bytes are read from it.
+fn read_open_secret_file(file: File) -> Result<String, SecretResolveError> {
     let invalid = |reason: &str| SecretResolveError::new(format!("secret file {reason}"));
-    let file = std::fs::File::open(path).map_err(|_| invalid("cannot be read"))?;
     let metadata = file.metadata().map_err(|_| invalid("cannot be read"))?;
     if !metadata.is_file() {
         return Err(invalid("is not a regular file"));
@@ -190,6 +251,16 @@ fn is_valid_mounted_name(name: &str) -> bool {
 /// if a future `VaelKeep` API is adopted, it would slot in as another
 /// [`SecretReferenceResolver`] implementation behind the same fail-closed
 /// startup resolution.
+///
+/// Containment is enforced on the opened file, not just on names:
+/// the canonicalized candidate must stay under the canonicalized mount
+/// root, and after opening, the handle itself is revalidated against
+/// the mount (on Linux via its `/proc/self/fd` canonical target, on
+/// other Unix via opened-vs-contained device/inode identity) before
+/// any bytes are read. Projected symlinks that resolve *inside* the
+/// mount (the usual versioned-secret projection shape) are accepted;
+/// any symlink escape — final component or intermediate directory —
+/// fails closed.
 pub struct VaelKeepMountResolver {
     mount_root: PathBuf,
 }
@@ -217,13 +288,63 @@ impl fmt::Debug for VaelKeepMountResolver {
     }
 }
 
+fn escapes_mount() -> SecretResolveError {
+    SecretResolveError::new("secret reference escapes mount")
+}
+
+/// Whether the already-opened `file` is the contained target it was
+/// opened as. On Linux the handle's canonical `/proc/self/fd` target
+/// must remain under `canonical_mount`; on other Unix the opened
+/// handle's device/inode must match the contained canonical candidate;
+/// elsewhere only the caller's canonical pre-check applies (see the
+/// module docs on platform behaviour).
+fn opened_file_is_contained(
+    file: &File,
+    canonical_mount: &Path,
+    canonical_candidate: &Path,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsFd, AsRawFd};
+        let _ = canonical_candidate;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_fd().as_raw_fd()));
+        std::fs::canonicalize(&fd_path).is_ok_and(|opened| opened.starts_with(canonical_mount))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let identity_matches = match (file.metadata(), std::fs::metadata(canonical_candidate)) {
+            (Ok(opened), Ok(candidate)) => {
+                opened.dev() == candidate.dev() && opened.ino() == candidate.ino()
+            }
+            _ => false,
+        };
+        identity_matches && canonical_candidate.starts_with(canonical_mount)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        canonical_candidate.starts_with(canonical_mount)
+    }
+}
+
 impl SecretReferenceResolver for VaelKeepMountResolver {
     fn resolve_secret(&self, reference: &str) -> Result<String, SecretResolveError> {
         if !is_valid_mounted_name(reference) {
             return Err(invalid_reference());
         }
-        let path = self.mount_root.join(reference);
-        read_bounded_secret_file(&path)
+        let cannot_read = || SecretResolveError::new("secret file cannot be read");
+        let canonical_mount = std::fs::canonicalize(&self.mount_root).map_err(|_| cannot_read())?;
+        let candidate = self.mount_root.join(reference);
+        let canonical_candidate = std::fs::canonicalize(&candidate).map_err(|_| cannot_read())?;
+        if !canonical_candidate.starts_with(&canonical_mount) {
+            return Err(escapes_mount());
+        }
+        let file = open_secret_file(&candidate)?;
+        if !opened_file_is_contained(&file, &canonical_mount, &canonical_candidate) {
+            return Err(escapes_mount());
+        }
+        read_open_secret_file(file)
     }
 }
 
@@ -314,6 +435,15 @@ mod tests {
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(contents).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo should run");
+        assert!(status.success(), "mkfifo failed: {status}");
     }
 
     fn assert_no_leak(rendered: &str, secrets: &[&str]) {
@@ -419,6 +549,87 @@ mod tests {
         let resolver = RejectingSecretResolver;
         assert!(resolver.resolve_secret("anything.txt").is_err());
         assert!(resolver.resolve_secret("vaelkeep:token").is_err());
+    }
+
+    /// A FIFO with no writer: a blocking open would hang here, so the
+    /// whole test completing (promptly) is the assertion that the
+    /// non-blocking Unix open + opened-handle regular check works.
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reader_rejects_fifo_without_blocking() {
+        let dir = temp_dir("fifo");
+        let fifo = dir.join("value.pipe");
+        make_fifo(&fifo);
+        let started = std::time::Instant::now();
+        let e = read_bounded_secret_file(&fifo).unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "FIFO rejection blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(e.to_string().contains("not a regular file"), "{e}");
+
+        // Same through the local resolver.
+        let resolver = LocalFileSecretResolver::new(&dir);
+        let e = resolver.resolve_secret("value.pipe").unwrap_err();
+        assert!(e.to_string().contains("not a regular file"), "{e}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Projected symlinks resolving inside the mount are accepted;
+    /// escapes through a final-component symlink, an intermediate
+    /// directory symlink, or a loop fail closed with no content read.
+    #[cfg(unix)]
+    #[test]
+    fn mounted_resolver_checks_symlink_containment_on_the_opened_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("vaelkeep-symlinks");
+        let mount = dir.join("vaelkeep");
+        write_file(&dir, "vaelkeep/sub/real-token", b"internal-value\n");
+        write_file(&dir, "outside.txt", b"outside-value\n");
+        write_file(&dir, "outside-dir/secret", b"outside-dir-value\n");
+        symlink("sub/real-token", mount.join("link-relative")).unwrap();
+        symlink(mount.join("sub/real-token"), mount.join("link-absolute")).unwrap();
+        symlink("sub", mount.join("team-link")).unwrap();
+        symlink("../outside.txt", mount.join("escape-relative")).unwrap();
+        symlink(dir.join("outside.txt"), mount.join("escape-absolute")).unwrap();
+        symlink("../outside-dir", mount.join("out-link")).unwrap();
+        symlink("loop2", mount.join("loop1")).unwrap();
+        symlink("loop1", mount.join("loop2")).unwrap();
+        make_fifo(&mount.join("mounted.pipe"));
+
+        let resolver = VaelKeepMountResolver::new(&mount);
+        for reference in ["link-relative", "link-absolute", "team-link/real-token"] {
+            assert_eq!(
+                resolver.resolve_secret(reference).unwrap(),
+                "internal-value",
+                "{reference}"
+            );
+        }
+        for reference in [
+            "escape-relative",
+            "escape-absolute",
+            "out-link/secret",
+            "loop1",
+        ] {
+            let e = resolver.resolve_secret(reference).unwrap_err();
+            assert_no_leak(
+                &e.to_string(),
+                &[
+                    "outside-value",
+                    "outside-dir-value",
+                    &dir.display().to_string(),
+                ],
+            );
+        }
+        // A FIFO inside the mount is contained but not regular: rejected
+        // from the opened handle, without blocking.
+        let e = resolver.resolve_secret("mounted.pipe").unwrap_err();
+        assert!(e.to_string().contains("not a regular file"), "{e}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

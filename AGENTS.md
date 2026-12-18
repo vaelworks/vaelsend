@@ -68,7 +68,15 @@ No test may contact a live provider or use a real credential.
    same pre-body point, and one naming a destination outside its
    allowlist gets `403` after strict parsing, before preflight/dispatch
    (roles never bypass allowlists). `GET /up` stays public. Any
-   malformed `[auth]` in either mode fails startup closed.
+   malformed `[auth]` in either mode fails startup closed. The
+   `/v1/admin` API reuses the same actor core server-side: reads require
+   a viewer/operator/admin role **and** the `history` scope, replay
+   requires operator+ plus `history` and an allowlisted destination,
+   edits require the `admin` role **and** `admin` scope; sender, legacy,
+   and local-trust actors are refused everywhere in the admin API.
+   Reads are actor-scoped (explicit admins read wide) and bounded
+   (`?limit=` ≤500); with no `AdminStore` wired every admin endpoint
+   fails closed `503` after auth — never simulate data.
 2. **No caller URLs, no redirects, no retries.** Destinations come only
    from operator config; the delivery client uses redirect policy
    `none` and performs at most one request per destination per batch.
@@ -117,7 +125,13 @@ No test may contact a live provider or use a real credential.
    any other control characters rejected — plain paths relative to the
    config directory, `vaelkeep:<name>` references under the
    operator-projected `<config-dir>/vaelkeep/` mount (projected files
-   only; **invent no remote VaelKeep/provider API**). Resolver errors
+   only; **invent no remote VaelKeep/provider API**). Unix opens are
+   non-blocking (`O_NONBLOCK`) with the opened handle's regular-file
+   check before any read (a FIFO secret path must never hang startup);
+   mounted targets are containment-checked on the opened file
+   (canonical target under the canonical mount; internal projected
+   symlinks pass, escapes fail closed; non-Unix platforms follow their
+   own open semantics — deployment is Unix/Linux). Resolver errors
    are discarded by the config layer (static messages only), resolved
    values are revalidated like inline ones, header-name conflicts
    (inline vs file, or within either source) are rejected
@@ -127,6 +141,14 @@ No test may contact a live provider or use a real credential.
    by construction — ids, roles, scopes, failure categories, destination
    names, expiries; never secrets, paths, URLs, or bodies; the ledger
    integration point is `build_*_with_audit`, and no ledger is shipped.
+   Admin data lives behind the typed `AdminStore` interface (named
+   references only, never URLs/secrets; mutations carry their audit
+   record into the same store call); production ships **no** store
+   implementation (synthetic memory stores exist only in tests) and
+   admin endpoints fail closed `503` until the durable ledger adapter
+   is wired via `build_*_with_admin_store`. Admin responses are
+   `no-store`, cookieless, and CORS-free (same-origin only); the example
+   client reads bearer tokens from a file only, never argv.
 7. **Public repo hygiene.** Zero real hostnames, IPs (beyond loopback
    fixture literals), tokens, or home paths in source, tests, fixtures,
    or docs. The sample config uses fake loopback endpoints, a fake
