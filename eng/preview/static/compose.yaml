@@ -1,0 +1,81 @@
+# VaelSend STATIC-ONLY simulation stack (Atlas test-hosting-vms.md,
+# Traefik recipe 2). Serves the static UI shell and nothing else:
+# one nginx container, no backend process, no fixture, no secrets,
+# no volumes, no published ports.
+#
+# This exists because the full preview stack (../compose.yaml) is
+# blocked until secret files can be provisioned. The static stack
+# proves only that the browser-facing shell, assets, TLS routing,
+# and CSP work. Every /v1 path is refused at the proxy by design.
+#
+# Non-secret parameters only — there is intentionally no .env file.
+# system-admin exports these in the root shell before running Compose
+# (host derived via Atlas eng/vars, digest resolved at preflight):
+#   VAELSEND_STATIC_HOST          vaelsend.<traefik domainApex>
+#   VAELSEND_STATIC_PROXY_IMAGE   nginx:1.28-alpine@sha256:<digest>
+#
+# Build context (".") is a physically separate, secret-free,
+# versioned copy (build-<reviewed-revision>/ on the VM, this static/
+# directory in the repo) holding only the Dockerfile, nginx.conf,
+# .dockerignore, and ui-build/. The deny-by-default .dockerignore is
+# the second barrier; the pre-build listing gate in README.md is the
+# proof. This stack is mutually exclusive with the full preview
+# stack on the same host — never run both.
+
+name: vaelsend-static
+
+x-preview-logging: &preview-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  vaelsend-static:
+    build:
+      context: .
+      dockerfile: Dockerfile.static
+      args:
+        VAELSEND_STATIC_PROXY_IMAGE: ${VAELSEND_STATIC_PROXY_IMAGE:?set-to-digest-pinned-nginx-alpine-ref}
+    image: vaelsend-static:preview
+    container_name: vaelsend-static
+    restart: unless-stopped
+    # Static-only budget: a single asset server.
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.1
+    pids_limit: 32
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    # Traefik labels on this (only) container, targeting its own
+    # edge listener. NO router-level tls label: any tls key on this
+    # router would replace the websecure wildcard certificate
+    # inherited from the entrypoint and fall back to the
+    # TRAEFIK DEFAULT CERT (runbook warning).
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-proxy"
+      - "traefik.http.routers.vaelsend-static.rule=Host(`${VAELSEND_STATIC_HOST:?derive-vaelsend-host-via-eng-vars}`)"
+      - "traefik.http.routers.vaelsend-static.entrypoints=websecure"
+      - "traefik.http.services.vaelsend-static.loadbalancer.server.port=8081"
+    networks:
+      - traefik-proxy
+    healthcheck:
+      # Internal loopback listener only (same namespace probes).
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8082/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging: *preview-logging
+
+networks:
+  traefik-proxy:
+    external: true
+    name: traefik-proxy

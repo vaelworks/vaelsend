@@ -1,0 +1,240 @@
+/**
+ * VaelSend STATIC-ONLY simulation preflight — STATIC checks only.
+ *
+ * Validates the committed static packaging in this directory: one
+ * asset-only nginx container, no backend, no secrets, no volumes,
+ * no published ports, and an edge that refuses every API/health
+ * path. This script never connects anywhere and needs no
+ * credentials, Docker socket, or host access.
+ *
+ * Usage:
+ *   vjs eng/preview/static/preflight.vts                      static checks
+ *   vjs eng/preview/static/preflight.vts --require-ui         + ui-build/ staged here
+ *   vjs eng/preview/static/preflight.vts --derive-host        resolve the preview
+ *                                                             host via Atlas eng/vars
+ *                                                             (local read only)
+ */
+
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+
+const STATIC_DIR = import.meta.dirname;
+
+let passes = 0;
+let failures = 0;
+
+function check(label: string, ok: boolean, detail = ''): void {
+  if (ok) {
+    passes += 1;
+    console.log(`ok   ${label}`);
+  } else {
+    failures += 1;
+    console.log(`FAIL ${label}${detail ? ` — ${detail}` : ''}`);
+  }
+}
+
+function readStaticFile(name: string): string | null {
+  try {
+    return readFileSync(join(STATIC_DIR, name), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function occurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
+
+function countFiles(dir: string): number {
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    total += entry.isDirectory() ? countFiles(join(dir, entry.name)) : 1;
+  }
+  return total;
+}
+
+const TEXT_FILES = [
+  'compose.yaml',
+  '.dockerignore',
+  'nginx.conf',
+  'Dockerfile.static',
+  'README.md',
+] as const;
+
+function staticChecks(): void {
+  const texts = new Map<string, string>();
+  for (const name of TEXT_FILES) {
+    const text = readStaticFile(name);
+    check(`file present: ${name}`, text !== null);
+    if (text !== null) texts.set(name, text);
+  }
+  const compose = texts.get('compose.yaml') ?? '';
+  const nginx = texts.get('nginx.conf') ?? '';
+  const dockerfile = texts.get('Dockerfile.static') ?? '';
+  const dockerignore = texts.get('.dockerignore') ?? '';
+  const readme = texts.get('README.md') ?? '';
+
+  // --- hygiene: loopback literals only, no floating tags -------------------
+  for (const [name, text] of texts) {
+    const ips = text.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) ?? [];
+    check(`${name}: only loopback address literals`, ips.every((ip) => ip === '127.0.0.1'), ips.filter((ip) => ip !== '127.0.0.1').join(', '));
+    check(`${name}: no floating image tag`, !text.includes(':latest'));
+  }
+
+  // --- Compose shape: one static service, nothing else ----------------------
+  check('compose: no published ports', !/^\s*ports\s*:/m.test(compose));
+  check('compose: no secrets', !/^\s*secrets\s*:/m.test(compose));
+  check('compose: no volumes', !/^\s*volumes\s*:/m.test(compose));
+  check('compose: no env_file (non-secret params only)', !compose.includes('env_file'));
+  check('compose: no service dependencies', !compose.includes('depends_on'));
+  check('compose: no shared-namespace service', !compose.includes('network_mode'));
+  check('compose: websecure entrypoint', compose.includes('traefik.http.routers.vaelsend-static.entrypoints=websecure'));
+  check('compose: traefik-proxy network selected',
+    compose.includes('traefik.docker.network=traefik-proxy') && compose.includes('external: true'));
+  check('compose: edge port is the proxy listener 8081',
+    compose.includes('traefik.http.services.vaelsend-static.loadbalancer.server.port=8081'));
+  check('compose: NO router tls label (wildcard inherited)', !compose.includes('routers.vaelsend-static.tls'));
+  check('compose: preview host required from env (non-secret)', compose.includes('${VAELSEND_STATIC_HOST:?'));
+  check('compose: proxy image digest required from env', compose.includes('${VAELSEND_STATIC_PROXY_IMAGE:?'));
+  check('compose: memory cap 128m with swap pinned', compose.includes('mem_limit: 128m') && compose.includes('memswap_limit: 128m'));
+  check('compose: cpu cap 0.1', compose.includes('cpus: 0.1'));
+  check('compose: read-only rootfs, unprivileged user',
+    occurrences(compose, 'read_only: true') === 1 && compose.includes('user: "101:101"'));
+
+  // --- Build context: deny-by-default .dockerignore ---------------------------
+  const diRules = dockerignore
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#'));
+  check('dockerignore: deny-by-default (first rule is **)', diRules[0] === '**');
+  check('dockerignore: permits only Dockerfile.static + nginx.conf',
+    diRules.includes('!Dockerfile.static') && diRules.includes('!nginx.conf'));
+  check('dockerignore: permits generated ui-build assets', diRules.includes('!ui-build/**'));
+  check('dockerignore: no backend artifacts or secret inputs',
+    !diRules.some((rule) => rule.startsWith('!') && (rule.includes('artifacts') || rule.includes('.env') || rule.includes('secrets') || rule.includes('vaelsend.toml'))));
+
+  // --- Dockerfile ---------------------------------------------------------------
+  check('dockerfile: digest-arg base image', dockerfile.includes('FROM ${VAELSEND_STATIC_PROXY_IMAGE}'));
+  check('dockerfile: runs as uid 101 (non-root)', dockerfile.includes('USER 101:101'));
+  check('dockerfile: UI presence + nginx config verified at build',
+    dockerfile.includes('test -s /usr/share/nginx/html/index.html') && dockerfile.includes('nginx -t'));
+
+  // --- nginx: static only, refuse all API/health on the edge --------------------
+  check('nginx: no upstream proxying anywhere', !nginx.includes('proxy_pass'));
+  check('nginx: edge listener 8081', nginx.includes('listen 8081;'));
+  check('nginx: internal loopback listener 127.0.0.1:8082', nginx.includes('listen 127.0.0.1:8082;'));
+  check('nginx: access logging off', nginx.includes('access_log off;'));
+  check('nginx: no custom log format', !nginx.includes('log_format'));
+  check('nginx: strict CSP, no inline/eval escape hatches',
+    nginx.includes("default-src 'self'") && nginx.includes("object-src 'none'") && nginx.includes("frame-ancestors 'none'")
+    && !nginx.includes('unsafe-inline') && !nginx.includes('unsafe-eval'));
+  check('nginx: CSP comment documents externalized bootstrap', nginx.includes('externalizes the SvelteKit bootstrap'));
+  check('nginx: /v1 refused', nginx.includes('location = /v1 { return 404; }'));
+  check('nginx: /v1/ refused (all API paths)', nginx.includes('location /v1/ { return 404; }'));
+  check('nginx: /up refused on edge', nginx.includes('location = /up { return 404; }'));
+  check('nginx: /health and /healthz refused on edge',
+    nginx.includes('location = /health { return 404; }') && nginx.includes('location = /healthz { return 404; }'));
+  check('nginx: notifications path never served',
+    !nginx.includes('location = /v1/notifications') && !nginx.includes('location /v1/notifications'));
+  check('nginx: hashed immutable assets cached', nginx.includes('location /_app/immutable/') && nginx.includes('expires 1y;'));
+  check('nginx: SPA fallback is GET/HEAD only', nginx.includes('if ($request_method !~ ^(GET|HEAD)$)'));
+
+  // --- docs carry the runbook invariants ----------------------------------------
+  check('docs: system-admin-only root-run from protected staging',
+    readme.includes('/etc/neotales/vaelsend-static') && readme.includes('0700') && readme.includes('root-run'));
+  check('docs: no env file, non-secret exported params', readme.includes('no env file'));
+  check('docs: versioned secret-free context with pre-build gate',
+    readme.includes('build-<reviewed-revision>') && readme.includes('find . -type f | sort'));
+  check('docs: baseline verification documented', readme.includes('Baseline (before deploy)'));
+}
+
+function artifactChecks(): void {
+  const uiIndex = join(STATIC_DIR, 'ui-build', 'index.html');
+  let uiOk = false;
+  let uiFiles = 0;
+  try {
+    uiOk = statSync(uiIndex).isFile() && statSync(uiIndex).size > 0;
+    uiFiles = countFiles(join(STATIC_DIR, 'ui-build'));
+  } catch {
+    uiOk = false;
+  }
+  check('artifact: static UI staged (ui-build/index.html present)', uiOk);
+  if (uiOk) console.log(`ok   artifact: ui-build file count ${uiFiles}`);
+}
+
+type TraefikVmShape = {
+  role?: unknown;
+  domainApex?: unknown;
+  ramGb?: unknown;
+  diskGb?: unknown;
+};
+
+async function deriveHost(): Promise<void> {
+  const workDir = process.env.NEOTALES_WORK_DIR ?? join(homedir(), 'work');
+  const varsUrl = pathToFileURL(join(workDir, 'atlas', 'eng', 'vars', 'index.ts')).href;
+  let requireHosts: unknown;
+  try {
+    const mod = (await import(varsUrl)) as { requireHosts?: unknown };
+    requireHosts = mod.requireHosts;
+  } catch {
+    check('derive-host: Atlas eng/vars importable', false, 'point NEOTALES_WORK_DIR at the work root holding the atlas checkout');
+    return;
+  }
+  if (typeof requireHosts !== 'function') {
+    check('derive-host: requireHosts exported by eng/vars', false);
+    return;
+  }
+  let traefik: TraefikVmShape | undefined;
+  try {
+    const hosts = (requireHosts as () => { hostingTestVms?: { traefik?: TraefikVmShape } })();
+    traefik = hosts?.hostingTestVms?.traefik;
+  } catch {
+    check('derive-host: eng/vars readable on this machine', false, 'internal vars unavailable; ask the operator with a readable atlas checkout');
+    return;
+  }
+  const apex = typeof traefik?.domainApex === 'string' ? traefik.domainApex : '';
+  const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const apexOk = apex !== '' && !apex.startsWith('*.') && apex.split('.').every((label) => dnsLabel.test(label));
+  check('derive-host: traefik domainApex is a plain DNS apex', apexOk);
+  if (!apexOk) return;
+  const host = `vaelsend.${apex}`;
+  console.log(`ok   derive-host: preview host ${host}`);
+  passes += 1;
+  if (typeof traefik?.ramGb === 'number' && typeof traefik?.diskGb === 'number') {
+    console.log(`ok   derive-host: traefik VM allocation ${traefik.ramGb} GiB RAM / ${traefik.diskGb} GB disk (from eng/vars)`);
+    passes += 1;
+  }
+}
+
+function printUsage(): void {
+  console.log([
+    'Usage: vjs eng/preview/static/preflight.vts [--require-ui] [--derive-host]',
+    '',
+    'Static validation only: no Docker, no network, no credentials.',
+  ].join('\n'));
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  if (args.includes('--help') || args.includes('-h')) {
+    printUsage();
+    return;
+  }
+  staticChecks();
+  if (args.includes('--require-ui')) {
+    artifactChecks();
+  }
+  if (args.includes('--derive-host')) {
+    await deriveHost();
+  }
+  console.log(`\npreflight: ${passes} passed, ${failures} failed`);
+  process.exit(failures > 0 ? 1 : 0);
+}
+
+main().catch((err: unknown) => {
+  console.error(`preflight failed unexpectedly: ${err instanceof Error ? err.message : 'unknown error'}`);
+  process.exit(1);
+});
