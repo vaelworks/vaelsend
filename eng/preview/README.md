@@ -1,0 +1,394 @@
+# VaelSend preview deployment — Traefik test VM
+
+Test-deployment packaging for the VaelSend admin preview: pinned
+containers, a Compose stack, a static-UI reverse proxy with an explicit
+admin allowlist, and the preflight / verification / rollback runbook.
+Target allocation is the **Traefik** test VM from
+`atlas/infra/test-hosting-vms.md`, recipe 2 (`traefik.enable=true` on
+`traefik-proxy`, TLS inherited from the `websecure` entrypoint), on the
+reviewed subdomain **`vaelsend`** under that VM's apex.
+
+> **Status: packaging only — nothing here is deployed.** The base commit
+> for this branch (`eb63223`) has no `/v1/admin/*` routes, no server-side
+> admin authentication, no persistence store, and no `ui/` tree yet.
+> This directory is the forward contract those slices must satisfy;
+> every deployment gate below stays closed until they land and this
+> branch is integrated on top of them. See [Gaps and blockers](#gaps-and-blockers).
+
+## Architecture
+
+```
+browser / operator (Tailscale network)
+  |
+  |  https://vaelsend.<traefik-apex>      host derived via eng/vars only
+  v
+Traefik edge (existing host stack, websecure entrypoint)
+  wildcard TLS inherited — NO router tls label (see below)
+  |
+  |  docker network: traefik-proxy (external, VM-local)
+  v
+vaelsend-server container IP :8081  <── labels live here (namespace owner)
+  └── shared network namespace:
+        nginx proxy :8081
+          ├── static UI (Svelte ui/build, baked into proxy image)
+          └── allowlisted /v1/admin/* ──► 127.0.0.1:8080 vaelsend-server
+ 127.0.0.1:8082 nginx internal health (same-namespace only)
+ 127.0.0.1:18081 synthetic fixture (optional `synthetic` profile)
+```
+
+Key properties:
+
+- **The Rust server never moves off loopback.** It binds
+  `127.0.0.1:8080` inside its container namespace, exactly as its own
+  config validation requires. The proxy shares that namespace
+  (`network_mode: service:vaelsend-server`), so the proxy's loopback is
+  the server's loopback — the only path in is through the proxy, and
+  the proxy is an allowlist, not a tunnel. From the `traefik-proxy`
+  network the container IP serves only the proxy port; the Rust port
+  refuses connections there (verified in the checklist below).
+- **No published ports.** Neither service declares `ports:`. The only
+  listener reachable from another container is the proxy's `:8081` on
+  the VM-local Docker network; Traefik is already the VM's TLS edge.
+- **Traefik labels sit on the namespace-owning container**
+  (`vaelsend-server`) and target port `8081`. With
+  `network_mode: service:*` the proxy has no network endpoint of its
+  own for Traefik's Docker provider to discover; the shared endpoint
+  belongs to the server container. This is the one deliberate
+  deviation-in-detail from the recipe's labeling example, and the
+  first-deploy route probe below is what proves it.
+- **No router-level `tls` label, ever.** In Traefik v3 any router `tls`
+  key replaces the `websecure` wildcard certificate and falls back to
+  the TRAEFIK DEFAULT CERT. Omitting it inherits the fleet wildcard.
+- **Budget: at most 512 MiB / 0.5 CPU total.** Server 256 MiB/0.30 +
+  proxy 128 MiB/0.10 by default (384 MiB/0.40); the opt-in synthetic
+  fixture brings the ceiling to exactly 512 MiB/0.50. `memswap_limit`
+  is pinned to `mem_limit` so the budget cannot be borrowed from swap.
+- **Persistence is a named volume**: `vaelsend-preview-data` mounted at
+  `/data`, fixed name, preserved across every rollback (see below).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `compose.yaml` | The two-container stack (+ opt-in fixture profile), Traefik labels, caps, secret mount, named volume. |
+| `Dockerfile.server` | Prebuilt `vaelsend-server` on digest-pinned `debian:trixie-slim`, uid 10001, loopback bind. |
+| `Dockerfile.proxy` | Static UI + `nginx.conf` on digest-pinned `nginx:1.28-alpine`, uid 101. |
+| `Dockerfile.fixture` | Prebuilt `fixture_receiver` for the `synthetic` profile, loopback bind only. |
+| `nginx.conf` | Edge proxy: static UI, admin allowlist, refusal of everything else, CSP, no access logs. |
+| `preflight.vts` | Static validator (VaelJS): no Docker, no network. See below. |
+| `.env.example` | Operator environment variable names; values derived at deploy time. |
+
+## Route allowlist (the whole proxying surface)
+
+The proxy forwards **only** these method+path combinations to
+`127.0.0.1:8080`. Every one requires an `Authorization` header at the
+proxy (presence only — the proxy never sees or validates the token)
+**and** server-side authentication in `vaelsend-server`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/admin/session` | exact |
+| GET | `/v1/admin/history` | exact |
+| GET | `/v1/admin/queue` | exact |
+| POST | `/v1/admin/queue/{id}/replay` | single-segment id, 1–128 chars of `[A-Za-z0-9._~-]`, alphanumeric first |
+| GET | `/v1/admin/providers` | exact |
+| PUT | `/v1/admin/providers/{id}` | id shape as above |
+| GET | `/v1/admin/destinations` | exact |
+| PUT | `/v1/admin/destinations/{id}` | id shape as above |
+| GET | `/v1/admin/templates` | exact |
+| PUT | `/v1/admin/templates/{id}` | id shape as above |
+| GET, PUT | `/v1/admin/retention` | exact; read or update |
+| GET | `/v1/admin/audit` | exact |
+
+Everything else is refused at the proxy and never reaches Rust:
+`POST /v1/notifications` (loopback-local callers only, by design),
+`/up` and `/health*` on the edge listener, any other `/v1/*` path, any
+wrong method on a known shape (`405`), trailing-slash, doubled-slash,
+case-variant, and encoded spellings (they may answer `404`/`405` or the
+SPA shell — the failure condition is any admin data or any proxied
+response, never the status code alone). Query strings pass through on
+allowlisted GETs; they never substitute for the Authorization header.
+
+## Staging artifacts (operator host, before any VM work)
+
+Artifacts are built from the **reviewed, integrated commit** (never from
+a dirty working tree), following the repo cache rules
+(`CARGO_TARGET_DIR=$NEOTALES_WORK_DIR/.cache/vaelsend/`):
+
+```bash
+cargo build --release -p vaelsend-server --bin vaelsend-server --example fixture_receiver
+# Svelte static build produces ui/build in the integrated tree.
+
+mkdir -p eng/preview/artifacts
+cp "$CARGO_TARGET_DIR/release/vaelsend-server"  eng/preview/artifacts/vaelsend-server
+cp "$CARGO_TARGET_DIR/release/examples/fixture_receiver" eng/preview/artifacts/fixture_receiver
+rsync -a ui/build/ eng/preview/ui-build/
+```
+
+`artifacts/` and `ui-build/` are git-ignored. Record the SHA-256 of
+each staged binary in the deployment log (outside the repo);
+`preflight.vts --require-artifacts` prints them and refuses non-ELF or
+non-executable staging. The runtime base must match the builder glibc:
+Rust 1.100 on Debian 13 (`debian:trixie-slim`), not bookworm.
+
+## Operator config contract (mounted later by system-admin)
+
+The server config is staged by `system-admin` only. Nobody else reads
+its contents; this plan names **properties**, never values:
+
+- path supplied at deploy time via `VAELSEND_CONFIG_FILE`, mounted by
+  Compose as a read-only secret at `/run/secrets/vaelsend.toml`
+  (mode `0400`, uid 10001);
+- binds loopback only (the binary also enforces this; Compose passes
+  `--bind 127.0.0.1:8080` explicitly);
+- destinations are **synthetic loopback targets only** — names such as
+  `synthetic-ok` pointing at `http://127.0.0.1:18081/ok` (the fixture
+  in the same namespace). Shape at the current base:
+
+  ```toml
+  bind = "127.0.0.1:8080"
+
+  [delivery]
+  timeout_ms = 3000
+  max_concurrency = 2
+
+  [[destinations]]
+  name = "synthetic-ok"
+  kind = "webhook"
+  url = "http://127.0.0.1:18081/ok"
+
+  [[destinations]]
+  name = "synthetic-fail"
+  kind = "webhook"
+  url = "http://127.0.0.1:18081/fail"
+  ```
+
+- server-side admin authentication enabled, resolving its token through
+  the operator's secret store (the deployer never receives the value;
+  verification borrows it from system-admin at check time only);
+- any persistence/history path under `/data` (the named volume);
+- delivery bounds kept small (`timeout_ms`, `max_concurrency` within
+  the server's own validated limits).
+
+Real provider URLs, real tokens, and non-loopback destinations have no
+place in this preview at any point, including during admin PUT tests:
+providers/destinations created through the preview UI stay synthetic.
+
+## Preflight
+
+### 1. Static (any host, no Docker)
+
+```bash
+vjs eng/preview/preflight.vts
+vjs eng/preview/preflight.vts --require-artifacts --with-fixture
+vjs eng/preview/preflight.vts --derive-host   # resolves vaelsend.<traefik apex> via Atlas eng/vars
+```
+
+The static pass asserts: required files present; no `ports:`; no
+floating image tags; loopback-only address literals; proxy in the
+server's namespace; Traefik labels with `websecure` and **no** router
+`tls` key; digest-pinned image env guards; memory/CPU split; named
+volume; read-only rootfs; nginx listeners, logging-off, strict CSP
+(no inline/eval escape hatches), and that the proxied surface is
+exactly the 10 locations in the table above, every one requiring and
+forwarding `Authorization` to loopback Rust and nowhere else.
+
+### 2. Capacity and route (on the Traefik VM, Docker-group operator)
+
+All commands run in `/srv/apps/vaelsend-preview` (checkout of the
+reviewed commit) with the filled `.env` loaded. Stop at the first
+failed gate.
+
+```bash
+# Allocation sanity (fleet baseline: 12 GiB RAM / 128 GB disk VM).
+free -m
+df -h /
+# Gates: available RAM >= 2048 MiB and available root >= 10 GiB.
+
+# Edge stack healthy, network present, no name collisions, no rival route.
+docker ps --format '{{.Names}}\t{{.Status}}'
+docker network inspect traefik-proxy --format '{{.Name}}'
+docker ps --format '{{.Names}}' | grep -c vaelsend-preview || true
+# Gates: Traefik container running; traefik-proxy exists; zero existing
+# vaelsend-preview-* containers (a previous stack must be rolled back
+# or deliberately adopted first — never run two at once).
+
+# Wildcard TLS actually covers this host (no -k anywhere).
+openssl s_client -connect "$VAELSEND_PREVIEW_HOST:443" \
+  -servername "$VAELSEND_PREVIEW_HOST" </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+# Gate: SAN covers the wildcard apex; subject is NOT the Traefik default cert.
+
+# Digest pinning is resolved here and recorded in the deployment log.
+docker buildx imagetools inspect debian:trixie-slim
+docker buildx imagetools inspect nginx:1.28-alpine
+# Set VAELSEND_RUNTIME_IMAGE / VAELSEND_PROXY_IMAGE to
+# <repo>:<exact-tag>@sha256:<digest> from this output. Mismatch with the
+# log from static preflight = stop and re-review.
+
+# Rendered config audit before anything starts.
+docker compose config
+# Gates: no ports section anywhere; caps as documented; labels show
+# entrypoints=websecure, loadbalancer port 8081, and NO tls key;
+# host equals the eng/vars-derived value.
+```
+
+Also confirm, by attestation from system-admin (names and modes only,
+never file contents): the config file exists at `VAELSEND_CONFIG_FILE`,
+is readable only by the container uid, enables server-side admin auth,
+contains synthetic loopback destinations only, and persists under
+`/data`. If any property cannot be attested, the deploy does not start.
+
+## Deploy
+
+```bash
+docker compose build
+docker compose up -d
+# Synthetic dispatch tests only:
+docker compose --profile synthetic up -d
+```
+
+Re-running `up -d` against an unchanged stack is the no-op check: it
+must report containers already running/healthy rather than recreating
+into a second application of anything. The fixture profile is never
+started for a plain admin-UI review.
+
+## Verification (isolated access)
+
+Run every row; any unexpected success on a refusal row, or any admin
+data without server-side authentication, means **roll back first,
+investigate second**.
+
+### Edge (through Traefik TLS, no `-k`)
+
+| Probe | Expected |
+|---|---|
+| `GET https://$VAELSEND_PREVIEW_HOST/` | `200`, HTML shell of the static UI; certificate validates, SAN is the fleet wildcard |
+| Browser load of the UI | App boots with no CSP errors in console (a blocked inline bootstrap = stop; fix by CSP hash, never by widening to inline script) |
+| `POST /v1/notifications` (any body) | Refused at proxy (`404`), nothing reaches Rust |
+| `GET /up`, `/health`, `/healthz` | `404` — Rust health is never proxied |
+| `GET /v1/admin/history` without `Authorization` | Proxy `401` with the generic JSON error; no upstream body |
+| `GET /v1/admin/history` with a bogus bearer token | Reaches Rust and is refused there (`401`/`403` server-side). A `200` here is a hard stop: server-side auth is missing |
+| `GET /v1/admin/history` with the operator token (system-admin channel) | `200` admin data — the only positive admin probe in this list |
+| `DELETE /v1/admin/providers/<id>`, `POST /v1/admin/providers` (no id) | `405` / `404` at proxy |
+| `/v1/admin/history/`, `//v1/admin/history`, spellings with encoded slashes or dot segments, uppercase variants | Never proxied admin data (proxy refusal or SPA shell) |
+| `GET /v1/notifications-ish`, `/api/…`, arbitrary `/v1/*` | Refused (`404`); the SPA shell is acceptable, upstream JSON is not |
+
+### Inside the shared namespace (loopback only)
+
+```bash
+docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8082/healthz
+# 200 "ok" — internal listener only.
+
+docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/up
+# 200 — Rust itself, reachable solely from inside the namespace.
+
+docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/v1/admin/history
+# Refused by the SERVER (401/403) with no Authorization header sent:
+# proves server-side auth does not trust the loopback peer.
+```
+
+### Off-namespace refusals
+
+```bash
+docker compose ps
+docker port vaelsend-preview-server || true
+docker port vaelsend-preview-proxy || true
+# Both empty: no host port is published by this stack.
+
+docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}'
+# Within the documented caps; fixture present only under its profile.
+
+# From the Traefik container, the Rust port must refuse on the container IP:
+docker exec "$(docker ps -qf name=traefik)" wget -qO- \
+  "http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' vaelsend-preview-server):8080/up" \
+  || echo "refused as expected"
+```
+
+### Logs
+
+The proxy writes no access log and has no `log_format`, so no
+Authorization value can be logged by that layer; the Rust server logs
+no header values either. Confirm without printing secrets into tickets:
+
+```bash
+docker compose logs --since 10m 2>/dev/null | grep -ci authorization
+# Gate: 0. Never paste raw logs anywhere; counts and redacted excerpts only.
+```
+
+## Rollback
+
+Rollback means: withdraw the route, stop the stack, **preserve the
+volume**. In order:
+
+1. **Withdraw the route first.** Stop the namespace-owning server
+   container — its Traefik labels are the discovery surface, so the
+   router disappears from the edge immediately:
+
+   ```bash
+   docker compose stop vaelsend-server vaelsend-proxy
+   ```
+
+2. **Stop the stack without touching data:**
+
+   ```bash
+   docker compose --profile synthetic down
+   ```
+
+   `down` **without `-v`** keeps the named volume. Never run
+   `down -v`, never `docker volume rm vaelsend-preview-data`, and never
+   prune volumes as part of a preview rollback. Weekly host cleanup
+   likewise never deletes named volumes; volume deletion is a separate,
+   reviewed action after inspection.
+3. **Confirm the withdrawal:** `curl -s -o /dev/null -w '%{http_code}\n'
+   "https://$VAELSEND_PREVIEW_HOST/"` now returns Traefik's `404`, and
+   `docker volume inspect vaelsend-preview-data` still succeeds.
+4. **Redeploy the previous reviewed build** by restaging its artifacts
+   (previous binaries + previous `ui/build`), rebuilding images, and
+   repeating the verification table. Images are retained locally after
+   rollback for forensics; do not delete them during an incident.
+5. The preserved volume is inspected (and only then pruned, if ever) by
+   a separate reviewed step with its contents handled as sensitive
+   operational data, synthetic or not.
+
+## Gaps and blockers
+
+Nothing in this directory deploys until every item here is closed by
+the integrated build and re-verified with `preflight.vts`:
+
+1. **Admin API does not exist at the base commit.** `/v1/admin/*`
+   routes, the exact path/method matrix, and the `{id}` shape assumed
+   above must be confirmed against the integrated implementation;
+   `nginx.conf` and the validator's expected-route list are updated in
+   the same change if the real shapes differ (including whether the
+   session route is singular as written here).
+2. **Server-side authentication is not implemented yet.** The proxy
+   checks header presence only. The integrated server must reject
+   unauthenticated admin requests *itself* — including requests arriving
+   over loopback from the proxy — or this preview must not expose the
+   admin surface at all. The bogus-token and direct-loopback probes
+   above are the acceptance test.
+3. **Persistence contract is unconfirmed.** The named volume is mounted
+   at `/data`, but the exact store path/config key belongs to the
+   ledger slice. The read-only secret mount also assumes admin PUTs
+   persist to the volume store, not by rewriting the TOML config; if
+   the integrated build rewrites its config file, the mount must become
+   a writable, volume-backed config arrangement before deploy.
+4. **No digests are committed.** `VAELSEND_RUNTIME_IMAGE` and
+   `VAELSEND_PROXY_IMAGE` must be resolved to `@sha256:` digests on the
+   VM at preflight and recorded in the deployment log; the exact
+   `nginx:1.28-alpine` tag must be proven to exist there. This change
+   landed with static validation only — no Docker operations were run
+   to resolve or verify them.
+5. **CSP vs. the real SvelteKit build is unverified.** The policy
+   forbids inline/eval script. If the integrated `ui/build` emits an
+   inline bootstrap, the fix is a reviewed CSP hash for that exact
+   script — never `unsafe-inline`.
+6. **Shared-namespace Traefik discovery is proven only at first
+   deploy.** Labels-on-the-owner is the documented workaround; if the
+   edge probe shows no route, stop and review a file-provider fallback
+   separately — do not improvise labels onto the proxy container.
+7. **The fixture is opt-in and log-silent for a reason.** It prints
+   captured bodies; Compose sets its logging driver to `none`. Keep
+   the profile off unless a synthetic dispatch test is the explicit
+   purpose of the session, and keep its destinations loopback-only.

@@ -1,0 +1,24 @@
+# Synthetic loopback destination fixture (Compose profile: synthetic).
+#
+# Runs the prebuilt fixture_receiver example binary in the shared
+# namespace, bound to 127.0.0.1:18081 only. It exists so synthetic
+# destinations can be exercised end to end without any real provider.
+# It is NOT part of the default stack and must never be pointed at
+# non-synthetic traffic: it prints captured request bodies to stdout
+# (Compose sets its logging driver to none for exactly that reason).
+
+ARG VAELSEND_RUNTIME_IMAGE
+FROM ${VAELSEND_RUNTIME_IMAGE}
+
+RUN groupadd --system --gid 10001 vaelsend \
+ && useradd --system --uid 10001 --gid vaelsend \
+      --home-dir /nonexistent --shell /usr/sbin/nologin vaelsend
+
+COPY artifacts/fixture_receiver /usr/local/bin/fixture_receiver
+RUN chmod 0555 /usr/local/bin/fixture_receiver \
+ && /usr/local/bin/fixture_receiver --help >/dev/null
+
+USER 10001:10001
+
+ENTRYPOINT ["/usr/local/bin/fixture_receiver", "--bind", "127.0.0.1:18081"]
+STOPSIGNAL SIGTERM
