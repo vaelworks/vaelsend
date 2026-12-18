@@ -150,9 +150,16 @@ No test may contact a live provider or use a real credential.
    settings in migrated `vs_admin_*` tables seeded from operator
    destination names/kinds, protected references tied to preconfigured
    destination/provider names); synthetic memory stores exist only in
-   tests, the shipped binary wires no store yet (runtime branch owns
-   that wiring; no separate storage path or competing runtime), and
-   admin endpoints fail closed `503` until wired. Session reports the
+   tests; the shipped binary wires it via
+   `build_*_with_durable_and_admin_store` on the same shared ledger the
+   runtime uses (no separate storage path or competing runtime) when
+   `[storage]` is enabled, and admin endpoints fail closed `503`
+   without storage. Persisted provider/destination `enabled` flags are
+   enforced before sync admission, async enqueue, failover, worker
+   dispatch, and replay (disabled = never sent, never failed over).
+   Retention maintenance is operator-TOML-gated (`[maintenance]`,
+   requires `[storage]`, startup + periodic from the binary).
+   Session reports the
    *effective* role (restricted admin → `operator`), never privileges
    from the configured role label alone. Retention maintenance is an
    opt-in module (`maintenance`, everything off by default, no runtime

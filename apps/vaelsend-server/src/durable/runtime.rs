@@ -4,10 +4,11 @@
 //!
 //! Exactly one runtime is built per process (when `[storage]` is
 //! enabled) and shared by the HTTP handlers and the background worker
-//! through the Laravel container as a [`DurableRuntimeHandle`]. Later
-//! admin-store adapters hook in by reading the same handle:
-//! `runtime.ledger()` is the shared `Arc<Ledger>` they wrap. This slice
-//! deliberately ships no `AdminStore` implementation.
+//! through the Laravel container as a [`DurableRuntimeHandle`]. The
+//! durable `AdminStore` adapter wraps the same handle's
+//! `runtime.ledger()` and is attached back via
+//! [`DurableRuntime::with_admin_store`] so dispatch enablement checks
+//! consult persisted settings.
 //!
 //! Opening the runtime recovers expired leases (crash recovery) before
 //! the server accepts work, and records a `durable_started` ledger audit
@@ -24,6 +25,7 @@ use tokio::task::JoinHandle;
 use vaelsend_core::{Dispatcher, DriverKind};
 use vaelsend_ledger::{Ledger, LedgerConfig, RetryPolicy};
 
+use crate::admin_store::AdminStoreHandle;
 use crate::audit::AuditSinkHandle;
 use crate::auth::AuthConfig;
 use crate::config_file::ServerConfig;
@@ -53,6 +55,10 @@ pub struct DurableRuntime {
     pub audit: AuditSinkHandle,
     /// Durable audit sink persisting server events into the ledger.
     pub audit_sink: Arc<DurableAuditSink>,
+    /// Persisted admin settings consulted for dispatch enablement
+    /// (absent when no `AdminStore` is wired, preserving legacy
+    /// behaviour for embedders that open a runtime without one).
+    pub admin_store: AdminStoreHandle,
 }
 
 impl fmt::Debug for DurableRuntime {
@@ -61,6 +67,7 @@ impl fmt::Debug for DurableRuntime {
             .field("storage_enabled", &self.storage.enabled)
             .field("async_enabled", &self.storage.async_enabled)
             .field("destinations", &self.destinations.len())
+            .field("admin_store_present", &self.admin_store.is_present())
             .finish_non_exhaustive()
     }
 }
@@ -107,6 +114,7 @@ pub async fn open_runtime(
         storage: storage.clone(),
         audit,
         audit_sink: Arc::clone(&audit_sink),
+        admin_store: AdminStoreHandle::absent(),
     });
     // Startup crash recovery before accepting work: expired leases
     // become unknown (never resent), then the startup itself is audited
@@ -188,6 +196,53 @@ impl DurableRuntime {
     #[must_use]
     pub fn destination_kind(&self, destination: &str) -> Option<DriverKind> {
         self.destinations.get(destination).copied()
+    }
+
+    /// Returns a copy of this runtime sharing the same ledger and
+    /// dispatcher, with the persisted admin settings store consulted
+    /// for dispatch enablement checks. The production binary wires
+    /// this via `build_*_with_durable_and_admin_store`; runtimes opened
+    /// without it keep the legacy always-enabled behaviour.
+    #[must_use]
+    pub fn with_admin_store(self: &Arc<Self>, admin_store: AdminStoreHandle) -> Arc<Self> {
+        Arc::new(Self {
+            ledger: Arc::clone(&self.ledger),
+            dispatcher: self.dispatcher.clone(),
+            auth: self.auth.clone(),
+            destinations: self.destinations.clone(),
+            storage: self.storage.clone(),
+            audit: self.audit.clone(),
+            audit_sink: Arc::clone(&self.audit_sink),
+            admin_store,
+        })
+    }
+
+    /// Fails with a `destination_disabled` validation error unless
+    /// every named destination (and its provider) is enabled in the
+    /// persisted admin settings. A no-op when no admin store is wired.
+    /// Called before sync admission, async enqueue, failover planning,
+    /// and worker dispatch so disabled destinations are never sent to
+    /// (and never fail over).
+    pub async fn check_destinations_enabled(
+        &self,
+        destinations: &[String],
+    ) -> vaelsend_ledger::LedgerResult<()> {
+        let Some(store) = self.admin_store.store() else {
+            return Ok(());
+        };
+        for destination in destinations {
+            let ready = store
+                .destination_enabled(destination)
+                .await
+                .map_err(|_| vaelsend_ledger::LedgerError::Database { kind: None })?;
+            if ready != Some(true) {
+                return Err(vaelsend_ledger::LedgerError::validation(
+                    "destination_disabled",
+                    "destination is disabled in admin settings",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Spawns the background worker loop (recovery sweeps + due async

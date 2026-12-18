@@ -40,6 +40,7 @@ use crate::durable::config::{
     payload_key_from_secret, validate_storage_key_id,
 };
 use crate::durable::runtime::DurableRuntime;
+use crate::maintenance::MaintenanceConfig;
 use crate::secrets::{CompositeSecretResolver, RejectingSecretResolver, SecretReferenceResolver};
 
 /// Default bind when neither file nor override names one (loopback).
@@ -93,6 +94,9 @@ pub struct ServerConfig {
     pub auth: AuthConfig,
     /// Durable ledger storage settings (disabled by default).
     pub storage: StorageConfig,
+    /// Retention maintenance settings (disabled by default; requires
+    /// storage when enabled).
+    pub maintenance: MaintenanceConfig,
 }
 
 impl ServerConfig {
@@ -104,6 +108,7 @@ impl ServerConfig {
         destinations: Vec<DestinationConfig>,
         auth: AuthConfig,
         storage: StorageConfig,
+        maintenance: MaintenanceConfig,
     ) -> Self {
         Self {
             bind,
@@ -111,6 +116,7 @@ impl ServerConfig {
             destinations,
             auth,
             storage,
+            maintenance,
         }
     }
 }
@@ -123,6 +129,7 @@ impl fmt::Debug for ServerConfig {
             .field("destinations", &self.destinations.len())
             .field("auth", &self.auth)
             .field("storage", &self.storage)
+            .field("maintenance", &self.maintenance)
             .finish()
     }
 }
@@ -142,6 +149,8 @@ struct RawFileConfig {
     auth: Option<RawAuth>,
     #[serde(default)]
     storage: Option<RawStorage>,
+    #[serde(default)]
+    maintenance: Option<RawMaintenance>,
     destinations: Vec<RawDestination>,
 }
 
@@ -191,6 +200,25 @@ struct RawStorage {
     retry: Option<RawRetry>,
     #[serde(default)]
     circuit: Option<RawCircuit>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMaintenance {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    prune_payloads_enabled: Option<bool>,
+    #[serde(default)]
+    archive_prune_enabled: Option<bool>,
+    #[serde(default)]
+    archive_dir: Option<String>,
+    #[serde(default)]
+    interval_secs: Option<u64>,
+    #[serde(default)]
+    batch_limit: Option<usize>,
+    #[serde(default)]
+    actor: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -393,12 +421,14 @@ fn parse_config_with_resolver(
     let configured: HashSet<&str> = destinations.iter().map(DestinationConfig::name).collect();
     let auth = resolve_auth(raw.auth, resolver, &configured)?;
     let storage = resolve_storage(raw.storage, resolver, &configured, storage_base_dir)?;
+    let maintenance = resolve_maintenance(raw.maintenance, storage.enabled, storage_base_dir)?;
     Ok(ServerConfig {
         bind,
         delivery,
         destinations,
         auth,
         storage,
+        maintenance,
     })
 }
 
@@ -493,6 +523,67 @@ fn resolve_storage(
         lease_ttl_ms: raw.lease_ttl_ms.unwrap_or(defaults.lease_ttl_ms),
     };
     config.validate()?;
+    Ok(config)
+}
+
+/// Resolves the optional `[maintenance]` table into validated
+/// [`MaintenanceConfig`]. Absent table = disabled defaults. Any other
+/// maintenance setting present while `enabled` is not true is a
+/// startup error, and maintenance requires `[storage]` to be enabled
+/// (it operates on the shared ledger + persisted retention settings).
+/// `archive_dir` resolves relative to the config directory like the
+/// storage path (used as-is by string parsers). These flags are
+/// operator-only config-file settings: they cannot be changed through
+/// the admin API, environment, or per-request input.
+fn resolve_maintenance(
+    raw: Option<RawMaintenance>,
+    storage_enabled: bool,
+    base_dir: Option<&Path>,
+) -> Result<MaintenanceConfig, ConfigLoadError> {
+    let Some(raw) = raw else {
+        return Ok(MaintenanceConfig::default());
+    };
+    let invalid = |message: &'static str| ConfigLoadError::new(message);
+    let any_other_set = raw.prune_payloads_enabled.is_some()
+        || raw.archive_prune_enabled.is_some()
+        || raw.archive_dir.is_some()
+        || raw.interval_secs.is_some()
+        || raw.batch_limit.is_some()
+        || raw.actor.is_some();
+    if !raw.enabled.unwrap_or(false) {
+        if any_other_set {
+            return Err(invalid("maintenance settings require enabled = true"));
+        }
+        return Ok(MaintenanceConfig::default());
+    }
+    if !storage_enabled {
+        return Err(invalid("maintenance requires storage to be enabled"));
+    }
+    let archive_dir = match raw.archive_dir.as_deref() {
+        Some(raw_dir) => {
+            if raw_dir.trim().is_empty() {
+                return Err(invalid("maintenance archive_dir is invalid"));
+            }
+            Some(base_dir.map_or_else(
+                || std::path::PathBuf::from(raw_dir),
+                |base| DurableRuntime::resolve_storage_path(base, raw_dir),
+            ))
+        }
+        None => None,
+    };
+    let defaults = MaintenanceConfig::default();
+    let config = MaintenanceConfig {
+        enabled: true,
+        prune_payloads_enabled: raw.prune_payloads_enabled.unwrap_or(false),
+        archive_prune_enabled: raw.archive_prune_enabled.unwrap_or(false),
+        archive_dir,
+        batch_limit: raw.batch_limit.unwrap_or(defaults.batch_limit),
+        interval_secs: raw.interval_secs.unwrap_or(defaults.interval_secs),
+        actor: raw.actor.unwrap_or(defaults.actor),
+    };
+    config
+        .validate()
+        .map_err(|_| invalid("maintenance configuration is invalid"))?;
     Ok(config)
 }
 

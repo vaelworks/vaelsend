@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 use tracing_subscriber::EnvFilter;
 use vaelsend_server::{
-    AuditSinkHandle, build_application, build_application_with_durable, load_config, open_runtime,
+    AdminStoreHandle, AuditSinkHandle, LedgerAdminStore, Maintenance, build_application,
+    build_application_with_durable_and_admin_store, load_config, open_runtime,
 };
 
 const USAGE: &str = "usage: vaelsend-server [--config PATH] [--bind IP:PORT]
@@ -22,8 +23,8 @@ Routes:
   POST /v1/notifications/async  schedule an encrypted durable job ([storage])
   GET  /v1/notifications/{id}   own-notification status + attempts ([storage])
   GET  /up                 health check
-  /v1/admin/*              admin API (503 until a durable AdminStore
-                           adapter is wired; see the library builders)
+  /v1/admin/*              admin API ([storage] durable store; 503
+                           when storage is disabled)
 
 Config: --config PATH, else $VAELSEND_CONFIG, else ./vaelsend.toml if
 present, else ./config.example.toml. --bind / $VAELSEND_BIND override
@@ -75,16 +76,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .unwrap_or_else(|_| EnvFilter::new("info,vaelsend_server=info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
-    // Durable path (opt-in via [storage]): open the ledger (with
-    // startup lease recovery), wire its audit sink, and spawn the
-    // background worker. Without [storage] the legacy path is unchanged.
-    let (app, worker_handle) = if config.storage.enabled {
+    // Durable path (opt-in via [storage]): open the shared ledger
+    // (with startup lease recovery), attach the durable admin store
+    // to this same runtime (dispatch enablement + admin settings),
+    // wire its audit sink, and spawn the worker plus (when configured
+    // in [maintenance]) periodic retention maintenance. Without
+    // [storage] the legacy path is unchanged and admin fails closed.
+    let (app, worker_handle, maintenance_handle) = if config.storage.enabled {
         let (runtime, audit_sink) = open_runtime(&config, AuditSinkHandle::tracing()).await?;
+        let adapter = LedgerAdminStore::from_ledger_and_destinations(
+            runtime.ledger().clone(),
+            &config.destinations,
+        )
+        .await
+        .map_err(|_| std::io::Error::other("admin store could not be opened"))?;
+        let admin_handle = AdminStoreHandle::from_shared(adapter.clone());
+        let runtime = runtime.with_admin_store(admin_handle.clone());
         let worker_handle = runtime.spawn_worker();
-        let app = build_application_with_durable(config, audit_sink.as_arc(), Some(runtime))?;
-        (app, Some(worker_handle))
+        let maintenance_handle = if config.maintenance.enabled {
+            let maintenance = Maintenance::new(
+                adapter,
+                runtime.ledger().clone(),
+                config.maintenance.clone(),
+            )
+            .map_err(|_| std::io::Error::other("maintenance configuration is invalid"))?;
+            Some(maintenance.spawn_periodic())
+        } else {
+            None
+        };
+        let app = build_application_with_durable_and_admin_store(
+            config,
+            audit_sink.as_arc(),
+            Some(runtime),
+            admin_handle,
+        )?;
+        (app, Some(worker_handle), maintenance_handle)
     } else {
-        (build_application(config)?, None)
+        (build_application(config)?, None, None)
     };
     app.boot()
         .await
@@ -104,6 +132,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     if let Some(worker_handle) = worker_handle {
         worker_handle.abort();
+    }
+    if let Some(maintenance_handle) = maintenance_handle {
+        maintenance_handle.abort();
     }
     tracing::info!("vaelsend-server stopped");
     Ok(())

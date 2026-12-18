@@ -42,10 +42,12 @@
 //! messages. If anything fails before the prune step, nothing is
 //! deleted.
 
+use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use vaelsend_ledger::{ArchiveBatch, Ledger, LedgerError};
 
@@ -56,8 +58,9 @@ const MAX_ARCHIVE_READBACK_BYTES: u64 = 128 * 1024 * 1024;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Operator configuration for [`Maintenance`]. Everything destructive
-/// defaults to off.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// defaults to off. `Debug` is manual and redacted (the archive
+/// directory path never appears).
+#[derive(Clone, PartialEq, Eq)]
 pub struct MaintenanceConfig {
     /// Master switch: when false, `run_once` is a no-op report.
     pub enabled: bool,
@@ -74,8 +77,42 @@ pub struct MaintenanceConfig {
     /// Bounded work per run (payload prune limit and archive batch
     /// limit), 1–1000.
     pub batch_limit: usize,
+    /// Periodic interval in seconds for `spawn_periodic`, 1–86400.
+    pub interval_secs: u64,
     /// Actor recorded on destructive ledger operations.
     pub actor: String,
+}
+
+impl fmt::Debug for MaintenanceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MaintenanceConfig")
+            .field("enabled", &self.enabled)
+            .field("prune_payloads_enabled", &self.prune_payloads_enabled)
+            .field("archive_prune_enabled", &self.archive_prune_enabled)
+            .field("archive_dir", &"<redacted>")
+            .field("batch_limit", &self.batch_limit)
+            .field("interval_secs", &self.interval_secs)
+            .field("actor", &self.actor)
+            .finish()
+    }
+}
+
+impl MaintenanceConfig {
+    /// Validates bounds. Errors are static and path-free.
+    pub fn validate(&self) -> Result<(), MaintenanceError> {
+        let valid = (1..=1000).contains(&self.batch_limit)
+            && (1..=86_400).contains(&self.interval_secs)
+            && vaelsend_ledger::validate_actor(&self.actor).is_ok()
+            && self
+                .archive_dir
+                .as_ref()
+                .is_none_or(|dir| !dir.as_os_str().is_empty());
+        if valid {
+            Ok(())
+        } else {
+            Err(MaintenanceError::InvalidConfig)
+        }
+    }
 }
 
 impl Default for MaintenanceConfig {
@@ -86,6 +123,7 @@ impl Default for MaintenanceConfig {
             archive_prune_enabled: false,
             archive_dir: None,
             batch_limit: 100,
+            interval_secs: 3600,
             actor: "maintenance".to_owned(),
         }
     }
@@ -212,11 +250,7 @@ impl Maintenance {
         ledger: Arc<Ledger>,
         config: MaintenanceConfig,
     ) -> Result<Arc<Self>, MaintenanceError> {
-        if config.batch_limit == 0 || config.batch_limit > 1000 {
-            return Err(MaintenanceError::InvalidConfig);
-        }
-        vaelsend_ledger::validate_actor(&config.actor)
-            .map_err(|_| MaintenanceError::InvalidConfig)?;
+        config.validate()?;
         let archive_root = match &config.archive_dir {
             Some(dir) => {
                 std::fs::create_dir_all(dir).map_err(|_| MaintenanceError::ArchiveIo)?;
@@ -356,6 +390,47 @@ impl Maintenance {
     /// overwrites), then reads it back and verifies integrity. Returns
     /// the file name and the parsed readback batch. On any failure the
     /// caller must not prune.
+    /// Spawns the periodic maintenance loop: a run immediately at
+    /// startup, then one every `interval_secs`. The runtime branch
+    /// owns scheduling policy beyond this loop (abort the handle at
+    /// shutdown). Failures are logged by static code only and never
+    /// stop the loop.
+    #[must_use]
+    pub fn spawn_periodic(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match this.run_once().await {
+                    Ok(report) => {
+                        tracing::info!(
+                            payloads_pruned = report
+                                .payload_prune
+                                .map_or(0, |counts| counts.payloads_pruned),
+                            deliveries_dead_lettered = report
+                                .payload_prune
+                                .map_or(0, |counts| counts.deliveries_dead_lettered),
+                            archived_notifications = report
+                                .archive
+                                .as_ref()
+                                .map_or(0, |archive| archive.notifications),
+                            pruned_notifications = report
+                                .archive
+                                .as_ref()
+                                .and_then(|archive| archive.pruned_notifications)
+                                .unwrap_or(0),
+                            skipped = report.skipped.len(),
+                            "maintenance run completed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(error_code = %error, "maintenance run failed; continuing");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(this.config.interval_secs)).await;
+            }
+        })
+    }
+
     fn write_archive_verified(
         root: &Path,
         batch: &ArchiveBatch,

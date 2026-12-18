@@ -59,14 +59,18 @@ is `ledger_admin::LedgerAdminStore` (shared `Ledger` + operator
 destinations; ledger-backed history/queue/timeline/replay, migrated
 SQLite settings seeded from TOML destination names/kinds, atomic
 mutation+audit, `destination_enabled`/`provider_enabled`/retention
-available for runtime wiring), wired via `build_*_with_admin_store`;
-the shipped binary wires no store yet and fails admin endpoints closed
-with `503` (runtime-branch wiring). Tests use both a synthetic
+available for runtime wiring), wired via
+`build_*_with_durable_and_admin_store`; the shipped binary wires it
+whenever `[storage]` is enabled (same shared ledger as the runtime)
+and fails admin endpoints closed with `503` without storage. Persisted
+provider/destination `enabled` flags gate sync admission, async enqueue,
+failover, worker dispatch, and replay. Tests use both a synthetic
 in-memory store and the real SQLite adapter with restart persistence.
 Retention maintenance lives in the `maintenance` module (`Maintenance`
 over the shared ledger + persisted retention settings): opt-in by
-default, bounded `run_once` for the runtime branch to call at startup
-and periodically, leased-job-safe payload pruning, and atomic verified
+default via `[maintenance]` TOML (requires `[storage]`), bounded
+`run_once` called by the binary at startup and every `interval_secs`,
+leased-job-safe payload pruning, and atomic verified
 metadata archiving (digest-named files in the operator-selected
 directory, readback-verified before any exact prune; no caller paths,
 no overwrites) once archival is enabled and configured.

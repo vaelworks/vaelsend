@@ -214,10 +214,13 @@ Same-origin JSON endpoints for the admin console, all snake_case with
   routes exactly these paths). The bearer token travels only in the
   `Authorization` header.
 - Data comes from a typed `AdminStore` (see [Configuration](#configuration)):
-  with no store wired — the shipped binary today, pending the durable
-  ledger adapter — every admin endpoint fails closed with
+  the binary wires the durable ledger adapter whenever `[storage]` is
+  enabled; without storage every admin endpoint fails closed with
   `503 admin_store_unavailable` after auth. Successful mutations are
-  recorded as audit records inside the store call.
+  recorded as audit records inside the store call. Persisted
+  provider/destination `enabled` flags are enforced before sync
+  sends, async enqueue, failover, worker dispatch, and replay — a
+  disabled destination is never sent to and never fails over.
 
 ### Fields
 
@@ -377,9 +380,29 @@ definitive rejections (429) with bounded jittered backoff only when
 targets when `failover_enabled` — never on ambiguous outcomes (5xx is
 ambiguous by default here: recorded `unknown`, never auto-retried) and
 never to destinations outside the actor's allowlist. Auth audit events
-persist into the same ledger (`DurableAuditSink`); the shared runtime
-handle also exposes the ledger for the later durable `AdminStore`
-adapter (no store is wired by the binary yet).
+persist into the same ledger (`DurableAuditSink`); the binary wraps the
+same shared ledger into the durable `AdminStore` adapter
+(`build_*_with_durable_and_admin_store`) so `/v1/admin` history/queue/
+settings/audit read the live ledger, and persisted provider/destination
+`enabled` flags are enforced before sync admission, async enqueue,
+failover planning, worker dispatch, and replay (a disabled destination
+is refused with `422 destination_disabled` on the notification paths
+and `403` on replay, and never fails over). With `[storage]` disabled
+none of this exists and behaviour is exactly the legacy path.
+
+**Maintenance (`[maintenance]`, operator-only).** Optional TOML table,
+valid only with `[storage]` enabled: `enabled`, `prune_payloads_enabled`,
+`archive_prune_enabled`, `archive_dir` (relative to the config file),
+`interval_secs` (1–86400, default 3600), `batch_limit` (1–1000, default
+100), `actor`. Any other setting while `enabled` is absent/false, or
+`enabled = true` without storage, is a startup error. Precedence: these
+TOML flags gate whether maintenance runs payload pruning and archive
+deletion at all; the persisted admin retention settings (editable via
+the admin API) gate archival itself (`archive_enabled`) and drive the
+eligibility cutoff, floored by the ledger's metadata-retention minimum
+age. The binary runs one pass at startup and then every
+`interval_secs`, aborting the loop at shutdown; failures are logged by
+static code and never stop the loop or the server.
 
 
 ## Configuration
@@ -510,18 +533,19 @@ its audit record committed atomically. Protected references map to preconfigured
 refs are tied to the seeded provider/destination names). Construct it
 from a shared `Ledger` via `LedgerAdminStore::new` /
 `from_ledger_and_destinations` and wire it with
-`build_*_with_admin_store`; the shipped binary does not wire a store
-yet (that lands with the delivery-runtime branch), so its admin
-endpoints fail closed with `503 admin_store_unavailable`. Enabled-state
+`build_*_with_admin_store`; the shipped binary wires it (via
+`build_*_with_durable_and_admin_store`) whenever `[storage]` is enabled,
+and its admin endpoints fail closed with `503 admin_store_unavailable`
+when storage is disabled. Enabled-state
 (`destination_enabled`/`provider_enabled`) and retention reads are
 exposed on the adapter for that runtime wiring. Tests exercise the
 contract against both a synthetic in-memory store and the real
 SQLite-backed adapter (including restart persistence).
 
 **Maintenance.** `vaelsend_server::Maintenance` (new `maintenance`
-module) is the bounded, opt-in retention API the runtime branch will
-call at startup and periodically — it owns no scheduler or dispatcher
-and is not wired into the binary yet. Construction takes the shared
+module) is the bounded, opt-in retention API the binary calls once at
+startup and then periodically when `[maintenance]` is enabled in TOML
+(operator-only flags; see below) — it owns no dispatcher. Construction takes the shared
 `Ledger`, the `AdminStore` (for persisted retention settings), and a
 `MaintenanceConfig` that disables everything by default: a master
 switch, a separate payload-prune opt-in, and a separate archive-prune

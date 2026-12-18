@@ -180,6 +180,7 @@ fn store_unavailable_response() -> Response {
 fn store_error_response(error: &AdminStoreError) -> Response {
     match error.kind() {
         AdminStoreErrorKind::NotFound => not_found_response(),
+        AdminStoreErrorKind::Forbidden => forbidden_response(),
         AdminStoreErrorKind::Conflict => admin_error(409, "conflict", "conflict", None),
         AdminStoreErrorKind::Unavailable => store_unavailable_response(),
         AdminStoreErrorKind::Invalid => validation_response(error.field().unwrap_or("body")),

@@ -432,6 +432,9 @@ pub struct AuditRecord {
 pub enum AdminStoreErrorKind {
     /// The addressed record does not exist (`404`).
     NotFound,
+    /// The actor may not perform the action on current settings
+    /// (e.g. replay to a disabled destination) (`403`).
+    Forbidden,
     /// The mutation conflicts with current state (`409`).
     Conflict,
     /// The store is unavailable (`503`); the API fails closed.
@@ -453,6 +456,15 @@ impl AdminStoreError {
     pub const fn not_found() -> Self {
         Self {
             kind: AdminStoreErrorKind::NotFound,
+            field: None,
+        }
+    }
+
+    /// The action is forbidden by current settings.
+    #[must_use]
+    pub const fn forbidden() -> Self {
+        Self {
+            kind: AdminStoreErrorKind::Forbidden,
             field: None,
         }
     }
@@ -501,6 +513,7 @@ impl fmt::Display for AdminStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.kind {
             AdminStoreErrorKind::NotFound => "admin record not found",
+            AdminStoreErrorKind::Forbidden => "admin operation forbidden",
             AdminStoreErrorKind::Conflict => "admin store conflict",
             AdminStoreErrorKind::Unavailable => "admin store unavailable",
             AdminStoreErrorKind::Invalid => "admin store validation failed",
@@ -553,6 +566,21 @@ pub trait AdminStore: Send + Sync {
         &'a self,
         id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ProviderRecord>, AdminStoreError>> + Send + 'a>>;
+
+    /// Whether the named destination **and its provider** are enabled
+    /// for dispatch (`None` when no such destination record exists).
+    /// The delivery runtime consults this before sync dispatch,
+    /// enqueue, failover, worker dispatch, and replay.
+    fn destination_enabled<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<bool>, AdminStoreError>> + Send + 'a>>;
+
+    /// Whether the named provider is enabled (`None` when absent).
+    fn provider_enabled<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<bool>, AdminStoreError>> + Send + 'a>>;
 
     /// Full-replace update of one provider, appending `audit`.
     fn update_provider<'a>(

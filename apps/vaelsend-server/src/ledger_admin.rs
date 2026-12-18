@@ -776,12 +776,51 @@ impl LedgerAdminStore {
         Ok(Some(queue_record(&notification, &delivery)))
     }
 
+    /// Combined dispatch readiness: the destination record exists and
+    /// both it and its provider are enabled (`None` when no such
+    /// destination record exists).
+    async fn destination_ready_option(&self, name: &str) -> Result<Option<bool>, AdminStoreError> {
+        let mut session = self
+            .ledger
+            .pool()
+            .acquire_sqlite_async()
+            .await
+            .map_err(|_| unavailable())?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(|_| unavailable())?;
+        let result = tx_first(
+            &mut *tx,
+            "SELECT d.enabled AS dest_enabled, p.enabled AS prov_enabled FROM vs_admin_destinations d JOIN vs_admin_providers p ON p.id = d.provider_id WHERE d.name = ?",
+            QueryOptions::new().bind_text(name.to_owned()),
+        )
+        .await;
+        let _ = tx.rollback_async().await;
+        match result? {
+            Some(row) => Ok(Some(
+                req_i64(&row, "dest_enabled")? != 0 && req_i64(&row, "prov_enabled")? != 0,
+            )),
+            None => Ok(None),
+        }
+    }
+
     async fn replay_inner(
         &self,
         id: &str,
         _at: SystemTime,
         audit: &AuditRecord,
     ) -> Result<QueueRecord, AdminStoreError> {
+        // Enabled-state gate before any ledger transition: a disabled
+        // destination/provider can never be replayed into the worker.
+        let existing = self
+            .ledger
+            .get_delivery(id)
+            .await
+            .map_err(|error| map_ledger_error(&error))?;
+        if self.destination_ready_option(&existing.destination).await? != Some(true) {
+            return Err(AdminStoreError::forbidden());
+        }
         let reason = audit
             .detail
             .clone()
@@ -1438,6 +1477,20 @@ impl AdminStore for LedgerAdminStore {
     ) -> Pin<Box<dyn Future<Output = Result<Option<ProviderRecord>, AdminStoreError>> + Send + 'a>>
     {
         Box::pin(async move { self.provider_item_inner(id).await })
+    }
+
+    fn destination_enabled<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<bool>, AdminStoreError>> + Send + 'a>> {
+        Box::pin(async move { self.destination_ready_option(name).await })
+    }
+
+    fn provider_enabled<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<bool>, AdminStoreError>> + Send + 'a>> {
+        Box::pin(async move { self.provider_enabled(id).await })
     }
 
     fn update_provider<'a>(

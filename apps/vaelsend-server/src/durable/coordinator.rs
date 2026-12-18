@@ -51,6 +51,7 @@ pub(crate) fn is_config_validation(error: &LedgerError) -> bool {
             if matches!(
                 *code,
                 "destination_not_allowed"
+                    | "destination_disabled"
                     | "destination_not_configured"
                     | "driver_kind_drift"
                     | "format_drift"
@@ -86,13 +87,18 @@ impl DurableRuntime {
     /// `plan`, applying failover mappings (per-request overrides first,
     /// then the static operator map) only when failover is enabled and
     /// the fallback is configured, non-colliding, and actor-allowed.
-    pub fn build_planned(
+    pub async fn build_planned(
         &self,
         actor: &Actor,
         notification: &Notification,
         plan: &DispatchPlan,
         failover_overrides: Option<&BTreeMap<String, String>>,
     ) -> LedgerResult<Vec<PlannedDelivery>> {
+        // Persisted enabled state gates admission itself: a disabled
+        // destination/provider is refused before anything is stored,
+        // for both sync dispatch and async enqueue.
+        self.check_destinations_enabled(&notification.destinations)
+            .await?;
         let mut planned = Vec::with_capacity(notification.destinations.len());
         for destination in &notification.destinations {
             let kind = self.destinations.get(destination).ok_or_else(|| {
@@ -124,6 +130,10 @@ impl DurableRuntime {
                     && to != *destination
                     && !notification.destinations.contains(&to)
                     && actor.allows_destination(&to)
+                    && self
+                        .check_destinations_enabled(std::slice::from_ref(&to))
+                        .await
+                        .is_ok()
                     && let Some(follow_kind) = self.destinations.get(&to)
                 {
                     let mut clone = notification.clone();
@@ -157,7 +167,7 @@ impl DurableRuntime {
         canonical_request: &[u8],
         idempotency_key: Option<String>,
     ) -> LedgerResult<Vec<DestinationResult>> {
-        let planned = self.build_planned(actor, notification, plan, None)?;
+        let planned = self.build_planned(actor, notification, plan, None).await?;
         let mut request = AdmissionRequest::new(
             actor.application_id().to_owned(),
             idempotency_key,
@@ -187,7 +197,9 @@ impl DurableRuntime {
         let scheduled_at_ms = request.scheduled_at_ms;
         let expires_at_ms = request.expires_at_ms;
         let failover_overrides = request.failover_overrides;
-        let planned = self.build_planned(actor, notification, plan, failover_overrides)?;
+        let planned = self
+            .build_planned(actor, notification, plan, failover_overrides)
+            .await?;
         let mut request = AdmissionRequest::new(
             actor.application_id().to_owned(),
             Some(idempotency_key),
@@ -405,6 +417,11 @@ impl DurableRuntime {
                 "actor may not send to this destination",
             ));
         }
+        // Persisted enabled state is rechecked at dispatch time (the
+        // destination may have been disabled after admission/enqueue):
+        // a disabled destination/provider is never sent to.
+        self.check_destinations_enabled(std::slice::from_ref(&row.destination))
+            .await?;
         match self.destinations.get(&row.destination) {
             Some(kind) if kind.as_str() == row.driver_kind => {}
             Some(_) => {

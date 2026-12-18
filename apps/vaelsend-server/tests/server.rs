@@ -149,6 +149,14 @@ async fn start_fixture() -> Fixture {
                         Duration::ZERO,
                         None,
                     )
+                } else if segment("limited") {
+                    (
+                        429,
+                        "Too Many Requests",
+                        r#"{"error":"fixture limited"}"#,
+                        Duration::ZERO,
+                        None,
+                    )
                 } else if segment("slow") {
                     (
                         200,
@@ -650,12 +658,50 @@ impl SyntheticAdminStore {
             .cloned())
     }
 
+    fn destination_enabled_sync(&self, name: &str) -> Option<bool> {
+        let destinations = self.destinations.lock().unwrap();
+        let destination = destinations.iter().find(|record| record.name == name)?;
+        let provider_id = destination.provider_id.clone();
+        let dest_enabled = destination.enabled;
+        drop(destinations);
+        let provider_enabled = self
+            .providers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|record| record.id == provider_id)
+            .map(|record| record.enabled);
+        match provider_enabled {
+            Some(provider_enabled) => Some(dest_enabled && provider_enabled),
+            None => Some(false),
+        }
+    }
+
+    fn provider_enabled_sync(&self, id: &str) -> Option<bool> {
+        self.providers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|record| record.id == id)
+            .map(|record| record.enabled)
+    }
+
     fn replay_queue_item_sync(
         &self,
         id: &str,
         at: SystemTime,
         audit: &AuditRecord,
     ) -> Result<QueueRecord, AdminStoreError> {
+        let destination_name = {
+            let queue = self.queue.lock().unwrap();
+            match queue.iter().find(|record| record.id == id) {
+                Some(record) => record.destination.clone(),
+                None => return Err(AdminStoreError::not_found()),
+            }
+        };
+        if self.destination_enabled_sync(&destination_name) != Some(true) {
+            return Err(AdminStoreError::forbidden());
+        }
         let mut queue = self.queue.lock().unwrap();
         let Some(record) = queue.iter_mut().find(|record| record.id == id) else {
             return Err(AdminStoreError::not_found());
@@ -925,6 +971,24 @@ impl AdminStore for SyntheticAdminStore {
         Box::pin(async move { self.provider_item_sync(id) })
     }
 
+    fn destination_enabled<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<bool>, AdminStoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move { Ok(self.destination_enabled_sync(name)) })
+    }
+
+    fn provider_enabled<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<bool>, AdminStoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move { Ok(self.provider_enabled_sync(id)) })
+    }
+
     fn update_provider<'a>(
         &'a self,
         id: &'a str,
@@ -1039,6 +1103,7 @@ async fn start_server_with_auth(
         destinations,
         auth,
         storage: vaelsend_server::StorageConfig::default(),
+        maintenance: vaelsend_server::MaintenanceConfig::default(),
     };
     start_loaded_server_on(
         listener,
@@ -4360,6 +4425,7 @@ async fn maintenance_prunes_payloads_archives_verifies_and_exact_prunes() {
             archive_prune_enabled: true,
             archive_dir: Some(archive_dir.clone()),
             batch_limit: 100,
+            interval_secs: 3600,
             actor: "maintenance".to_owned(),
         },
     )
@@ -4506,6 +4572,7 @@ async fn maintenance_never_touches_leased_jobs_and_refuses_corrupt_archives() {
             archive_prune_enabled: false,
             archive_dir: Some(archive_dir.clone()),
             batch_limit: 100,
+            interval_secs: 3600,
             actor: "maintenance".to_owned(),
         },
     )
@@ -4552,6 +4619,7 @@ async fn maintenance_never_touches_leased_jobs_and_refuses_corrupt_archives() {
             archive_prune_enabled: true,
             archive_dir: Some(archive_dir.clone()),
             batch_limit: 100,
+            interval_secs: 3600,
             actor: "maintenance".to_owned(),
         },
     )
@@ -4565,5 +4633,478 @@ async fn maintenance_never_touches_leased_jobs_and_refuses_corrupt_archives() {
     );
 
     ledger.close();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn reserve_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn spawn_binary(config_path: &Path) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_vaelsend-server"))
+        .arg("--config")
+        .arg(config_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+async fn wait_up(client: &reqwest::Client, base: &str, child: &mut std::process::Child) {
+    for _ in 0..100 {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "server binary exited before becoming healthy"
+        );
+        let healthy = client
+            .get(format!("{base}/up"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().as_u16() == 200);
+        if healthy {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("server binary did not become healthy at {base}");
+}
+
+fn stop_binary(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn fixture_marker_count(fixture: &Fixture, marker: &str) -> usize {
+    fixture
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|captured| captured.body.contains(marker))
+        .count()
+}
+
+fn system_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // full binary lifecycle scenario
+async fn production_binary_wires_durable_store_maintenance_and_enabled_gating() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("binary-durable");
+    for (file, token) in [
+        ("viewer.txt", "token-viewer-synthetic"),
+        ("operator.txt", "token-operator-synthetic"),
+        ("admin.txt", "token-admin-synthetic"),
+        ("sender.txt", "token-sender-synthetic"),
+    ] {
+        write_file(&dir, &format!("conf/{file}"), &format!("{token}\n"));
+    }
+    write_file(
+        &dir,
+        "conf/payload-key.txt",
+        &format!("{}\n", "ab".repeat(32)),
+    );
+    let db_path = dir.join("ledger.sqlite");
+    let archive_dir = dir.join("protected-archive");
+    let port = reserve_port();
+    let base = format!("http://127.0.0.1:{port}");
+    let apps_toml = r#"
+[auth]
+mode = "applications"
+
+[[auth.applications]]
+id = "viewer-app"
+role = "viewer"
+destinations = ["hook-a"]
+
+[[auth.applications.credentials]]
+token_file = "viewer.txt"
+
+[[auth.applications]]
+id = "operator-app"
+role = "operator"
+destinations = ["hook-a", "hook-b"]
+
+[[auth.applications.credentials]]
+token_file = "operator.txt"
+
+[[auth.applications]]
+id = "admin-app"
+role = "admin"
+destinations = ["hook-b"]
+
+[[auth.applications.credentials]]
+token_file = "admin.txt"
+
+[[auth.applications]]
+id = "sender-app"
+role = "sender"
+destinations = ["hook-a", "hook-b"]
+
+[[auth.applications.credentials]]
+token_file = "sender.txt"
+"#;
+    let destinations_toml = format!(
+        r#"
+[[destinations]]
+name = "hook-a"
+kind = "webhook"
+url = "{}/ok/binary-a"
+
+[[destinations]]
+name = "hook-b"
+kind = "webhook"
+url = "{}/limited"
+
+[[destinations]]
+name = "hook-c"
+kind = "webhook"
+url = "{}/ok/binary-c"
+"#,
+        fixture.base, fixture.base, fixture.base
+    );
+    let config_text = format!(
+        r#"
+bind = "127.0.0.1:{port}"
+{apps_toml}
+{destinations_toml}
+[storage]
+enabled = true
+path = "{db}"
+async_enabled = true
+retry_enabled = true
+failover_enabled = true
+key_file = "payload-key.txt"
+key_id = "test-2026"
+worker_poll_ms = 50
+worker_batch = 20
+lease_ttl_ms = 30000
+
+[storage.retry]
+max_attempts = 1
+base_delay_ms = 1000
+max_delay_ms = 8000
+
+[storage.failover]
+hook-a = "hook-c"
+
+[maintenance]
+enabled = true
+prune_payloads_enabled = false
+archive_prune_enabled = false
+archive_dir = "{archive}"
+interval_secs = 3600
+batch_limit = 100
+actor = "maintenance"
+"#,
+        db = db_path.display(),
+        archive = archive_dir.display(),
+    );
+    let config_path = write_file(&dir, "conf/vaelsend.toml", &config_text);
+    let client = client();
+    let operator = bearer("token-operator-synthetic");
+    let admin = bearer("token-admin-synthetic");
+    let sender = bearer("token-sender-synthetic");
+
+    let mut child = spawn_binary(&config_path);
+    wait_up(&client, &base, &mut child).await;
+    // Startup maintenance prepared the operator archive directory.
+    assert!(archive_dir.is_dir(), "maintenance archive dir created");
+
+    // Sync activity lands in durable history.
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &json!({"title": "sync-before-disable", "body": "b", "destinations": ["hook-a"]}),
+        Some(&sender),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted");
+    assert_eq!(fixture_marker_count(&fixture, "sync-before-disable"), 1);
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/history", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["items"][0]["destination"], "hook-a");
+    assert_eq!(body["items"][0]["status"], "accepted");
+
+    // Disable hook-a in persisted admin settings.
+    let disable_body = json!({
+        "name": "hook-a",
+        "kind": "webhook",
+        "provider_id": "prov-webhook",
+        "routing_ref": "vault:destinations/hook-a",
+        "enabled": false
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-a",
+        Some(&admin),
+        &disable_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enabled"], false);
+
+    // Sync send to the disabled destination is refused before
+    // admission/dispatch — and never fails over to hook-c.
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &json!({"title": "sync-after-disable", "body": "b", "destinations": ["hook-a"]}),
+        Some(&sender),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(error_code(&body), "destination_disabled");
+    assert_eq!(fixture_marker_count(&fixture, "sync-after-disable"), 0);
+
+    // Async enqueue to the disabled destination is likewise refused.
+    let enqueue_body = json!({
+        "notification": {"title": "enqueue-denied", "body": "b", "destinations": ["hook-a"]},
+        "idempotency_key": "enqueue-denied-1"
+    });
+    let response = client
+        .post(format!("{base}/v1/notifications/async"))
+        .header("authorization", &sender)
+        .json(&enqueue_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 422, "enqueue while disabled");
+    assert_eq!(fixture_marker_count(&fixture, "enqueue-denied"), 0);
+
+    // Worker gate: schedule a future job while enabled, disable before
+    // it is due, and prove the worker never sends it.
+    let enable_body = json!({
+        "name": "hook-a",
+        "kind": "webhook",
+        "provider_id": "prov-webhook",
+        "routing_ref": "vault:destinations/hook-a",
+        "enabled": true
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-a",
+        Some(&admin),
+        &enable_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let due_at = system_now_ms() + 1_500;
+    let gated_body = json!({
+        "notification": {"title": "worker-gated", "body": "b", "destinations": ["hook-a"]},
+        "idempotency_key": "worker-gated-1",
+        "scheduled_at_ms": due_at
+    });
+    let response = client
+        .post(format!("{base}/v1/notifications/async"))
+        .header("authorization", &sender)
+        .json(&gated_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 202, "async schedule accepted");
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-a",
+        Some(&admin),
+        &disable_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        system_now_ms() < due_at,
+        "test setup raced the scheduled job (disable landed after due)"
+    );
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    assert_eq!(fixture_marker_count(&fixture, "worker-gated"), 0);
+
+    // Dead-letter + replay into the worker: hook-b answers 404
+    // (definitive), max_attempts=1 dead-letters it; replay re-queues
+    // it and the worker sends it again.
+    let dead_body = json!({
+        "notification": {"title": "deadletter-job", "body": "b", "destinations": ["hook-b"]},
+        "idempotency_key": "deadletter-1"
+    });
+    let response = client
+        .post(format!("{base}/v1/notifications/async"))
+        .header("authorization", &sender)
+        .json(&dead_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        202,
+        "deadletter schedule accepted"
+    );
+    let text = response.text().await.unwrap();
+    let scheduled: Value = serde_json::from_str(&text).unwrap();
+    let queue_id = scheduled["deliveries"][0]["delivery_id"]
+        .as_str()
+        .expect("delivery id")
+        .to_owned();
+
+    let mut held = false;
+    for _ in 0..100 {
+        let (status, body, _) = admin_get(&client, &base, "/v1/admin/queue", Some(&admin)).await;
+        assert_eq!(status, 200, "{body}");
+        if body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == queue_id && item["status"] == "held")
+        {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(held, "dead-letter job should appear in the queue as held");
+    assert_eq!(fixture_marker_count(&fixture, "deadletter-job"), 1);
+
+    // Disabling hook-b blocks replay; re-enabling lets the worker run it.
+    let disable_b = json!({
+        "name": "hook-b",
+        "kind": "webhook",
+        "provider_id": "prov-webhook",
+        "routing_ref": "vault:destinations/hook-b",
+        "enabled": false
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-b",
+        Some(&admin),
+        &disable_b,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body, _) = admin_replay(&client, &base, &queue_id, Some(&operator)).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(error_code(&body), "forbidden");
+
+    let enable_b = json!({
+        "name": "hook-b",
+        "kind": "webhook",
+        "provider_id": "prov-webhook",
+        "routing_ref": "vault:destinations/hook-b",
+        "enabled": true
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-b",
+        Some(&admin),
+        &enable_b,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body, _) = admin_replay(&client, &base, &queue_id, Some(&operator)).await;
+    assert_eq!(status, 202, "{body}");
+
+    let mut resent = false;
+    for _ in 0..100 {
+        if fixture_marker_count(&fixture, "deadletter-job") >= 2 {
+            resent = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(resent, "worker should re-send the replayed job");
+
+    // Restart: settings (disabled hook-a), history, and audit persist.
+    stop_binary(&mut child);
+    let mut child2 = spawn_binary(&config_path);
+    wait_up(&client, &base, &mut child2).await;
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/history", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["destination"] == "hook-a" && item["status"] == "accepted"),
+        "{body}"
+    );
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/destinations", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    let hook_a_enabled = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "hook-a")
+        .and_then(|item| item["enabled"].as_bool())
+        .expect("hook-a settings row persists");
+    assert!(!hook_a_enabled, "disable persists across restart: {body}");
+
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &json!({"title": "after-restart-disabled", "body": "b", "destinations": ["hook-a"]}),
+        Some(&sender),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(error_code(&body), "destination_disabled");
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/audit", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["action"] == "destination.update"),
+        "{body}"
+    );
+    stop_binary(&mut child2);
+
+    // No-store binary: admin fails closed 503, notifications still work.
+    let port2 = reserve_port();
+    let base2 = format!("http://127.0.0.1:{port2}");
+    let no_storage_text = format!("bind = \"127.0.0.1:{port2}\"\n{apps_toml}\n{destinations_toml}");
+    let no_storage_path = write_file(&dir, "conf/no-storage.toml", &no_storage_text);
+    let mut child3 = spawn_binary(&no_storage_path);
+    wait_up(&client, &base2, &mut child3).await;
+    let (status, body, _) = admin_get(&client, &base2, "/v1/admin/session", Some(&admin)).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(error_code(&body), "admin_store_unavailable");
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base2,
+        &json!({"title": "no-store-sync", "body": "b", "destinations": ["hook-a"]}),
+        Some(&sender),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(fixture_marker_count(&fixture, "no-store-sync"), 1);
+    stop_binary(&mut child3);
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

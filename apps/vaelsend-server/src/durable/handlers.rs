@@ -78,7 +78,7 @@ fn authenticate(
     audit: &AuditSinkHandle,
     request: &AxumRequest,
 ) -> Result<Actor, Response> {
-    match authenticate_actor_from_request(auth, request) {
+    match authenticate_actor_from_request(auth, request.headers()) {
         Ok(actor) => {
             audit.emit(&AuditEvent::AuthenticationSucceeded {
                 application_id: actor.application_id().to_owned(),

@@ -10,9 +10,12 @@
 //!
 //! The shared [`DurableRuntime`] is registered in the Laravel
 //! container as a [`DurableRuntimeHandle`] (absent when storage is
-//! disabled) so later admin-store adapters can wrap
-//! `runtime.ledger()` without new wiring. This module ships no
-//! `AdminStore` implementation and no admin settings persistence.
+//! disabled). The durable `AdminStore` adapter
+//! (`crate::ledger_admin::LedgerAdminStore`) wraps the same
+//! `runtime.ledger()`, is attached back via
+//! `DurableRuntime::with_admin_store` for dispatch enablement checks,
+//! and is wired by the binary through
+//! `build_*_with_durable_and_admin_store` whenever storage is enabled.
 
 pub mod audit_sink;
 pub mod config;
