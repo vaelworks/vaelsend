@@ -1,0 +1,27 @@
+# vaelsend-static preview image: static UI assets only, no backend.
+#
+# VAELSEND_STATIC_PROXY_IMAGE is REQUIRED and must be a digest-pinned
+# ref (nginx:1.28-alpine@sha256:<digest> resolved at preflight). The
+# image runs as the unprivileged nginx user (101); nginx.conf is
+# written for a non-root master (pid and temp paths under /tmp,
+# ports > 1024) and a read-only rootfs. The /docker-entrypoint.d
+# scripts are bypassed on purpose: ENTRYPOINT is nginx itself, so no
+# template/envsubst step can mutate the committed config.
+#
+# ui-build/ is staged into the build context by a separate follow-up
+# (it is not committed here). The build fails closed without it:
+# the index.html test below and `nginx -t` both run at image build.
+
+ARG VAELSEND_STATIC_PROXY_IMAGE
+FROM ${VAELSEND_STATIC_PROXY_IMAGE}
+
+COPY nginx.conf /etc/nginx/nginx.conf
+COPY ui-build/ /usr/share/nginx/html/
+RUN test -s /usr/share/nginx/html/index.html && nginx -t
+
+USER 101:101
+
+ENTRYPOINT ["nginx", "-g", "daemon off;"]
+STOPSIGNAL SIGQUIT
+HEALTHCHECK --interval=30s --timeout=3s --retries=3 --start-period=5s \
+  CMD wget -qO- http://127.0.0.1:8082/healthz || exit 1

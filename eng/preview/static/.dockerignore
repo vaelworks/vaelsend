@@ -1,0 +1,15 @@
+# Deny-by-default build context for eng/preview/static (simulation).
+#
+# ONLY the exact files an image build needs may enter the context:
+# the static Dockerfile, nginx.conf, and the generated ui-build/
+# assets (staged separately; not committed in this repo). Everything
+# else — env files, configs, secrets, docs, tooling — is excluded.
+#
+# This deployment has no secret files at all; the deny-by-default
+# context keeps it that way even if the staging directory is reused.
+
+**
+!Dockerfile.static
+!nginx.conf
+!ui-build
+!ui-build/**
