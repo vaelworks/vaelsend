@@ -350,6 +350,19 @@ pub struct LedgerConfig {
     pub budgets: RateBudgets,
     /// Default retry policy for async admissions without one.
     pub retry_policy: RetryPolicy,
+    /// Explicit duplicate-risk opt-in for HTTP 5xx outcomes.
+    ///
+    /// A 5xx answer proves the destination responded, not that it did not
+    /// process the notification (it may have accepted the work and then
+    /// failed downstream), so the default (`false`) treats 5xx as
+    /// *ambiguous*: the delivery becomes `unknown`, with no automatic
+    /// retry, failover, or replay, until an operator reconciles it with
+    /// quiescence evidence. Enable this only for providers whose contract
+    /// guarantees a 5xx means "not processed" (or whose sends are otherwise
+    /// duplicate-safe, e.g. provider idempotency keys), accepting the
+    /// duplicate-delivery risk. HTTP 429 is unaffected: it remains a
+    /// definitive, retryable rejection.
+    pub allow_ambiguous_5xx_retry: bool,
     /// Per-destination circuit breaker policy.
     pub circuit_policy: CircuitPolicy,
     /// Retention windows for payloads and metadata.
@@ -369,6 +382,7 @@ impl Default for LedgerConfig {
         Self {
             budgets: RateBudgets::default(),
             retry_policy: RetryPolicy::default(),
+            allow_ambiguous_5xx_retry: false,
             circuit_policy: CircuitPolicy::default(),
             retention: RetentionPolicy::default(),
             fingerprint_key: None,
@@ -384,6 +398,7 @@ impl fmt::Debug for LedgerConfig {
         f.debug_struct("LedgerConfig")
             .field("budgets", &self.budgets)
             .field("retry_policy", &self.retry_policy)
+            .field("allow_ambiguous_5xx_retry", &self.allow_ambiguous_5xx_retry)
             .field("circuit_policy", &self.circuit_policy)
             .field("retention", &self.retention)
             .field("has_fingerprint_key", &self.fingerprint_key.is_some())

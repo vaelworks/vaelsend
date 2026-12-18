@@ -1489,7 +1489,11 @@ impl Ledger {
     /// Atomic under `BEGIN IMMEDIATE` with a status CAS: concurrent
     /// claimants produce exactly one lease. The caller then performs
     /// network I/O **without** holding a transaction and records the
-    /// outcome via [`Self::record_attempt_result`].
+    /// outcome via [`Self::record_attempt_result`]. The lease fences
+    /// ledger state only — it cannot fence an external request from a
+    /// worker that resumes after expiry — so callers must re-validate
+    /// with [`Self::validate_lease`] immediately before sending (see
+    /// that method for the residual duplicate risk).
     pub async fn begin_attempt(
         &self,
         delivery_id: &str,
@@ -1697,13 +1701,79 @@ impl Ledger {
         })
     }
 
+    /// Re-validates a lease immediately before network I/O.
+    ///
+    /// Workers **must** call this after [`Self::begin_attempt`] and
+    /// immediately before sending, keeping the gap as small as their
+    /// control flow allows. It re-reads the attempt and delivery and
+    /// fails with [`LedgerError::LeaseLost`] unless the attempt is still
+    /// leased to this exact fencing token and the lease has not expired.
+    ///
+    /// Residual risk (explicit): a database lease fences *ledger state*,
+    /// not the network. A worker paused long enough (GC, scheduling,
+    /// partition) can resume after its lease expired and after recovery
+    /// or reconciliation moved the delivery on; the window between this
+    /// check and the send cannot be closed by the database, and an
+    /// external request already in flight cannot be recalled. Pre-send
+    /// validation shrinks the window — it does not eliminate duplicate
+    /// sends from a resumed worker. Providers that support idempotency
+    /// keys should also receive the delivery/attempt identity so
+    /// duplicates are absorbed downstream.
+    pub async fn validate_lease(
+        &self,
+        attempt_id: &str,
+        lease_id: &str,
+    ) -> LedgerResult<AttemptLease> {
+        validate_record_id(attempt_id)?;
+        validate_record_id(lease_id)?;
+        let mut session = self
+            .pool
+            .acquire_sqlite_async()
+            .await
+            .map_err(LedgerError::from_db)?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(LedgerError::from_db)?;
+        let result = async {
+            let now_ms = self.now_ms();
+            let attempt = load_attempt(&mut *tx, attempt_id).await?;
+            let delivery = load_delivery(&mut *tx, &attempt.delivery_id).await?;
+            if attempt.state != AttemptState::Leased {
+                return Err(LedgerError::LeaseLost);
+            }
+            Self::check_attempt_lease_tx(&mut *tx, &attempt, &delivery, lease_id, now_ms).await?;
+            if delivery.status != DeliveryStatus::Leased {
+                return Err(LedgerError::LeaseLost);
+            }
+            Ok(AttemptLease {
+                attempt_id: attempt.id.clone(),
+                notification_id: attempt.notification_id.clone(),
+                delivery_id: delivery.id.clone(),
+                destination: delivery.destination.clone(),
+                attempt_number: attempt.attempt_number,
+                lease_id: lease_id.to_owned(),
+                lease_expires_at_ms: attempt.lease_expires_at_ms,
+            })
+        }
+        .await;
+        let _ = tx.rollback_async().await;
+        result
+    }
+
     /// Records the outcome of a leased attempt against its fencing lease.
     ///
     /// Rules enforced here:
     /// - accepted is terminal (siblings already accepted are never resent);
     /// - unknown/ambiguous outcomes never schedule a retry or failover —
-    ///   they require [`crate::Ledger::reconcile_unknown`];
-    /// - rejected outcomes fail over to a pre-approved, circuit-checked
+    ///   they require [`crate::Ledger::reconcile_unknown`] with quiescence
+    ///   evidence;
+    /// - HTTP 5xx rejections are ambiguous by default (the destination may
+    ///   have processed the notification before failing) and become
+    ///   `unknown` with the observed status preserved, unless the
+    ///   operator enabled the explicit duplicate-risk opt-in
+    ///   (`allow_ambiguous_5xx_retry`);
+    /// - other rejected outcomes fail over to a pre-approved, circuit-checked
     ///   fallback when one was planned, otherwise async deliveries retry
     ///   with bounded jittered backoff until their attempt budget, then
     ///   dead-letter; sync deliveries are single-attempt;
@@ -1808,6 +1878,52 @@ impl Ledger {
                 .attempt(ctx.attempt.id.clone())
                 .destination(ctx.delivery.destination.clone())
                 .metadata(json!({"http_status": ctx.http_status})),
+            now_ms,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Applies the default ambiguous-5xx outcome: the attempt row keeps
+    /// the observed HTTP status, but the delivery becomes `unknown`
+    /// (terminal-ambiguous), a circuit failure is counted, and no retry,
+    /// failover, or replay is scheduled. Only reachable when the
+    /// duplicate-risk opt-in is off; see [`LedgerConfig::allow_ambiguous_5xx_retry`](crate::config::LedgerConfig::allow_ambiguous_5xx_retry).
+    async fn apply_ambiguous_5xx_tx(
+        &self,
+        tx: &mut (dyn Transaction<'_> + '_),
+        ctx: &AttemptCtx<'_>,
+        now_ms: i64,
+    ) -> LedgerResult<()> {
+        tx_exec(
+            tx,
+            "UPDATE vs_deliveries SET status = 'unknown', lease_id = NULL, lease_owner = NULL, lease_expires_at_ms = NULL, next_attempt_at_ms = NULL, last_http_status = ?, last_error_code = 'http_5xx', updated_at_ms = ? WHERE id = ?",
+            bind_opt_i64(QueryOptions::new(), ctx.http_status)
+                .bind_i64(now_ms)
+                .bind_text(ctx.delivery.id.clone()),
+        )
+        .await?;
+        circuit_on_failure_tx(
+            tx,
+            &ctx.delivery.destination,
+            now_ms,
+            &self.config.circuit_policy,
+            Some(&ctx.notification.id),
+            Some(&ctx.delivery.id),
+        )
+        .await?;
+        write_audit(
+            tx,
+            AuditDraft::new("attempt_unknown", ctx.attempt.worker_id.clone())
+                .notification(ctx.notification.id.clone())
+                .delivery(ctx.delivery.id.clone())
+                .attempt(ctx.attempt.id.clone())
+                .destination(ctx.delivery.destination.clone())
+                .detail("http_5xx_ambiguous")
+                .metadata(json!({
+                    "http_status": ctx.http_status,
+                    "ambiguous_5xx": true,
+                })),
             now_ms,
         )
         .await?;
@@ -1944,8 +2060,12 @@ impl Ledger {
         now_ms: i64,
     ) -> LedgerResult<()> {
         let retry_policy = load_retry_policy(tx, &ctx.notification.id).await?;
+        // 429 is definitively retryable. Ambiguous 5xx reaches this path
+        // only under the explicit duplicate-risk opt-in; 501/505 stay
+        // terminal rejections either way.
         let retryable = ctx.notification.mode == NotificationMode::Async
-            && ctx.outcome.rejection_is_retryable();
+            && (ctx.outcome.rejection_is_retryable()
+                || (self.config.allow_ambiguous_5xx_retry && ctx.outcome.is_ambiguous_5xx()));
         if retryable && ctx.delivery.cycle_attempt_count < retry_policy.max_attempts {
             let mut delay = retry_policy.delay_for_attempt(
                 ctx.delivery.cycle_attempt_count.max(1),
@@ -2130,6 +2250,19 @@ impl Ledger {
             }
             AttemptOutcome::Unknown { .. } => {
                 self.apply_unknown_tx(tx, &ctx, now_ms).await?;
+            }
+            AttemptOutcome::Rejected { http_status, .. }
+                if (500..600).contains(http_status)
+                    && *http_status != 501
+                    && *http_status != 505
+                    && !self.config.allow_ambiguous_5xx_retry =>
+            {
+                // Default duplicate-risk policy: a 5xx answer does not prove
+                // the destination skipped processing, so the delivery is
+                // ambiguous (unknown) — no retry, failover, or replay —
+                // until an operator reconciles it with quiescence evidence.
+                // The attempt row keeps the observed HTTP status.
+                self.apply_ambiguous_5xx_tx(tx, &ctx, now_ms).await?;
             }
             AttemptOutcome::Rejected { .. } => {
                 failover_delivery_id = self.apply_rejected_tx(tx, &ctx, now_ms).await?;

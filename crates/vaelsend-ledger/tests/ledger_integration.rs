@@ -12,8 +12,8 @@ use vaelsend_core::{DeliveryStatus as CoreStatus, DestinationResult};
 use vaelsend_ledger::{
     AdmissionRequest, AsyncAdmission, AttemptOutcome, CircuitPolicy, DeliveryStatus, FailoverPlan,
     Ledger, LedgerConfig, LedgerError, ListNotificationsQuery, NotificationMode,
-    NotificationStatus, PayloadKey, PlannedDelivery, RateBudget, RateBudgets, RetentionPolicy,
-    RetryPolicy, UnknownErrorCode, UnknownResolution,
+    NotificationStatus, PayloadKey, PlannedDelivery, RateBudget, RateBudgets,
+    ReconciliationEvidence, RetentionPolicy, RetryPolicy, UnknownErrorCode, UnknownResolution,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1_000);
@@ -90,6 +90,10 @@ fn request(
 
 fn key32(byte: u8) -> PayloadKey {
     PayloadKey::from_bytes([byte; 32])
+}
+
+fn quiesced_evidence() -> ReconciliationEvidence {
+    ReconciliationEvidence::new(true, "provider-log-ref-1").with_provider_receipt("rcpt-9")
 }
 
 async fn admit_one(
@@ -517,6 +521,9 @@ async fn async_retry_backoff_dead_letter_and_audited_replay() {
     };
     config.circuit_policy = CircuitPolicy::new(0, 30_000);
     config.retry_policy = RetryPolicy::new(3, 1_000, 8_000);
+    // This scenario exercises the retry path for 500/503 under an
+    // explicit duplicate-risk opt-in (see the default-ambiguous test).
+    config.allow_ambiguous_5xx_retry = true;
     let ledger = clock.open_memory(config).await;
 
     let base = request(
@@ -657,6 +664,7 @@ async fn unknown_outcomes_are_never_retried_and_crash_recovery_reconciles() {
             UnknownResolution::ConfirmedNotDelivered,
             "op:alice",
             "provider logs show no receipt",
+            &quiesced_evidence(),
         )
         .await
         .unwrap();
@@ -710,6 +718,7 @@ async fn unknown_outcomes_are_never_retried_and_crash_recovery_reconciles() {
             UnknownResolution::ConfirmedAccepted,
             "op:bob",
             "provider confirms acceptance",
+            &quiesced_evidence(),
         )
         .await
         .unwrap();
@@ -791,6 +800,9 @@ async fn failover_only_after_definitive_rejection_or_open_circuit() {
     let clock = TestClock::new(t0);
     let mut config = clock.config();
     config.circuit_policy = CircuitPolicy::new(1, 30_000);
+    // Opt in: the 503 in sub-case (1) is treated as a definitive
+    // rejection that may fail over, duplicating risk accepted explicitly.
+    config.allow_ambiguous_5xx_retry = true;
     config.budgets = RateBudgets {
         global: RateBudget::disabled(),
         per_app: RateBudget::disabled(),
@@ -880,6 +892,7 @@ async fn failover_substitution_when_circuit_open_at_admission() {
     let clock3 = TestClock::new(t0);
     let mut config3 = clock3.config();
     config3.circuit_policy = CircuitPolicy::new(1, 30_000);
+    config3.allow_ambiguous_5xx_retry = true;
     config3.budgets = RateBudgets {
         global: RateBudget::disabled(),
         per_app: RateBudget::disabled(),
@@ -1117,7 +1130,8 @@ async fn retention_payload_prune_and_verified_archive_prune() {
             .is_terminal()
     );
 
-    // Export both terminal notifications; digest verifies.
+    // Past metadata retention (90d): both terminal notifications export.
+    clock.advance(83 * 86_400_000);
     let batch = ledger.export_archive(clock.now(), 10).await.unwrap();
     assert_eq!(batch.notifications.len(), 2);
     assert!(batch.verify_digest());
@@ -1392,5 +1406,411 @@ fn core_result_conversion_maps_ambiguity_safely() {
         AttemptOutcome::Unknown {
             error_code: UnknownErrorCode::Timeout
         }
+    );
+}
+
+#[tokio::test]
+async fn default_ambiguous_5xx_never_retries_fails_over_or_replays() {
+    let t0 = 1_700_000_000_000;
+    let clock = TestClock::new(t0);
+    let mut config = clock.config();
+    config.budgets = RateBudgets {
+        global: RateBudget::disabled(),
+        per_app: RateBudget::disabled(),
+        per_destination: RateBudget::disabled(),
+    };
+    config.circuit_policy = CircuitPolicy::new(0, 30_000);
+    // Default duplicate-risk policy: allow_ambiguous_5xx_retry stays false.
+    let ledger = clock.open_memory(config).await;
+
+    let planned = planned("primary", "webhook", "webhook")
+        .with_failover(FailoverPlan::new("backup", "slack", "message", "op:bob").unwrap());
+    let outcome = ledger
+        .admit_async(
+            AsyncAdmission::new(
+                request("app", "amb-1", b"amb-canonical", vec![planned]),
+                b"amb-payload".to_vec(),
+                "k1",
+            )
+            .unwrap(),
+            &key32(8),
+        )
+        .await
+        .unwrap();
+    let delivery_id = outcome.deliveries[0].id.clone();
+
+    let rec = lease_and_record(
+        &ledger,
+        &delivery_id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 503,
+            retry_after_ms: None,
+        },
+    )
+    .await;
+    assert_eq!(rec.delivery.status, DeliveryStatus::Unknown);
+    assert_eq!(rec.delivery.last_http_status, Some(503));
+    assert_eq!(rec.delivery.last_error_code.as_deref(), Some("http_5xx"));
+    assert_eq!(rec.attempt.state.as_str(), "rejected");
+    assert!(rec.failover_delivery_id.is_none());
+    let stored = ledger
+        .get_by_idempotency("app", "amb-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.deliveries.len(), 1, "no failover row may be created");
+
+    assert_eq!(
+        ledger.list_due_deliveries(10).await.unwrap(),
+        [] as [vaelsend_ledger::DueDelivery; 0]
+    );
+    let begin_err = ledger
+        .begin_attempt(&delivery_id, "worker-1", None)
+        .await
+        .unwrap_err();
+    assert_eq!(begin_err.code(), "ambiguous_outcome");
+    let replay_err = ledger
+        .manual_replay(&delivery_id, "op:alice", "try again")
+        .await
+        .unwrap_err();
+    assert_eq!(replay_err.code(), "ambiguous_outcome");
+
+    // Sync observed status is preserved on the record for wire mapping
+    // (a sync adapter maps Unknown + 5xx back to a rejected result).
+    let sync_outcome = admit_one(&ledger, "app", "amb-sync", b"amb-sync", "dest-a").await;
+    let sync_rec = lease_and_record(
+        &ledger,
+        &sync_outcome.deliveries[0].id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 500,
+            retry_after_ms: None,
+        },
+    )
+    .await;
+    assert_eq!(sync_rec.delivery.status, DeliveryStatus::Unknown);
+    assert_eq!(sync_rec.delivery.last_http_status, Some(500));
+    assert_eq!(sync_rec.notification_status, NotificationStatus::Unknown);
+
+    // Reconciled with quiescence evidence, 429 remains a definitive
+    // retryable rejection.
+    ledger
+        .reconcile_unknown(
+            &delivery_id,
+            UnknownResolution::ConfirmedNotDelivered,
+            "op:alice",
+            "provider log confirms no processing",
+            &quiesced_evidence(),
+        )
+        .await
+        .unwrap();
+    let rec429 = lease_and_record(
+        &ledger,
+        &delivery_id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 429,
+            retry_after_ms: Some(5_000),
+        },
+    )
+    .await;
+    // 429 is a definitive rejection, so the pre-approved failover (not a
+    // same-destination retry) takes it — unlike the ambiguous 503 above.
+    assert_eq!(rec429.delivery.status, DeliveryStatus::FailedOver);
+    let failover_id = rec429.failover_delivery_id.expect("429 failover created");
+    let backup = ledger.get_delivery(&failover_id).await.unwrap();
+    assert_eq!(backup.destination, "backup");
+    assert_eq!(backup.status, DeliveryStatus::Pending);
+}
+
+#[tokio::test]
+async fn reconcile_requires_worker_quiescence() {
+    let clock = TestClock::new(1_700_000_000_000);
+    let ledger = clock.open_memory(clock.config()).await;
+    let outcome = admit_one(&ledger, "app", "q1", b"q-one", "dest-a").await;
+    lease_and_record(
+        &ledger,
+        &outcome.deliveries[0].id,
+        "worker-1",
+        AttemptOutcome::Unknown {
+            error_code: UnknownErrorCode::Timeout,
+        },
+    )
+    .await;
+
+    let refused = ledger
+        .reconcile_unknown(
+            &outcome.deliveries[0].id,
+            UnknownResolution::ConfirmedAccepted,
+            "op:alice",
+            "provider says accepted",
+            &ReconciliationEvidence::new(false, "provider-log-ref-1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "worker_not_quiesced");
+    assert_eq!(
+        ledger
+            .get_delivery(&outcome.deliveries[0].id)
+            .await
+            .unwrap()
+            .status,
+        DeliveryStatus::Unknown
+    );
+
+    let bad_ref = ledger
+        .reconcile_unknown(
+            &outcome.deliveries[0].id,
+            UnknownResolution::ConfirmedAccepted,
+            "op:alice",
+            "provider says accepted",
+            &ReconciliationEvidence::new(true, ""),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_ref.code(), "invalid_evidence_ref");
+
+    let reconciled = ledger
+        .reconcile_unknown(
+            &outcome.deliveries[0].id,
+            UnknownResolution::ConfirmedAccepted,
+            "op:alice",
+            "provider says accepted",
+            &quiesced_evidence(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconciled.status, DeliveryStatus::Accepted);
+}
+
+#[tokio::test]
+async fn validate_lease_rejects_expired_and_stale_workers() {
+    let clock = TestClock::new(1_700_000_000_000);
+    let ledger = clock.open_memory(clock.config()).await;
+    let outcome = admit_one(&ledger, "app", "vl1", b"vl-one", "dest-a").await;
+    let delivery_id = outcome.deliveries[0].id.clone();
+
+    let lease = ledger
+        .begin_attempt(&delivery_id, "worker-1", Some(1_000))
+        .await
+        .unwrap();
+    // Immediately pre-send validation passes for the live lease holder.
+    let validated = ledger
+        .validate_lease(&lease.attempt_id, &lease.lease_id)
+        .await
+        .unwrap();
+    assert_eq!(validated.attempt_id, lease.attempt_id);
+    let wrong = ledger
+        .validate_lease(&lease.attempt_id, "lease_nope_x")
+        .await
+        .unwrap_err();
+    assert_eq!(wrong.code(), "lease_lost");
+
+    // Worker pauses past expiry: validation now fails before any send.
+    clock.advance(2_000);
+    let expired = ledger
+        .validate_lease(&lease.attempt_id, &lease.lease_id)
+        .await
+        .unwrap_err();
+    assert_eq!(expired.code(), "lease_lost");
+
+    // Recovery marks unknown; quiesced reconciliation reopens it; a new
+    // worker completes it; the stale worker stays fenced out.
+    let recovered = ledger.recover_expired_leases(10).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    ledger
+        .reconcile_unknown(
+            &delivery_id,
+            UnknownResolution::ConfirmedNotDelivered,
+            "op:alice",
+            "worker confirmed stopped; provider log shows no receipt",
+            &quiesced_evidence(),
+        )
+        .await
+        .unwrap();
+    lease_and_record(
+        &ledger,
+        &delivery_id,
+        "worker-2",
+        AttemptOutcome::Accepted {
+            http_status: 200,
+            provider_id: None,
+        },
+    )
+    .await;
+    let stale = ledger
+        .validate_lease(&lease.attempt_id, &lease.lease_id)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), "lease_lost");
+}
+
+#[tokio::test]
+async fn archive_refused_after_replay_completes_again() {
+    let t0 = 1_700_000_000_000;
+    let clock = TestClock::new(t0);
+    let ledger = retention_ledger(&clock).await;
+
+    let mut base = request(
+        "app",
+        "stale-1",
+        b"stale-canonical",
+        vec![planned("dest-a", "webhook", "webhook")],
+    );
+    base.retry_policy = Some(RetryPolicy::new(1, 1_000, 8_000));
+    let outcome = ledger
+        .admit_async(
+            AsyncAdmission::new(base, b"stale-body".to_vec(), "k1")
+                .unwrap()
+                .expires_at(t0 + 200 * 86_400_000),
+            &key32(7),
+        )
+        .await
+        .unwrap();
+    let delivery_id = outcome.deliveries[0].id.clone();
+    let dead = lease_and_record(
+        &ledger,
+        &delivery_id,
+        "worker-1",
+        AttemptOutcome::Rejected {
+            http_status: 429,
+            retry_after_ms: None,
+        },
+    )
+    .await;
+    assert_eq!(dead.delivery.status, DeliveryStatus::DeadLetter);
+
+    clock.advance(91 * 86_400_000);
+    let batch = ledger.export_archive(clock.now(), 10).await.unwrap();
+    assert_eq!(batch.notifications.len(), 1);
+    assert_eq!(
+        batch.notifications[0].status,
+        NotificationStatus::DeadLetter
+    );
+
+    // Replay + complete again after export: the old archive is stale
+    // (new completion time, attempts, and audits) and must be refused.
+    ledger
+        .manual_replay(&delivery_id, "op:alice", "destination recovered")
+        .await
+        .unwrap();
+    lease_and_record(
+        &ledger,
+        &delivery_id,
+        "worker-1",
+        AttemptOutcome::Accepted {
+            http_status: 200,
+            provider_id: None,
+        },
+    )
+    .await;
+    let err = ledger
+        .prune_archived(&batch, &batch.digest, "op:alice")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.code(), "archive_stale" | "archive_ineligible"),
+        "unexpected code {}",
+        err.code()
+    );
+    let delivery = ledger.get_delivery(&delivery_id).await.unwrap();
+    assert_eq!(delivery.status, DeliveryStatus::Accepted);
+}
+
+#[tokio::test]
+async fn archive_stale_after_later_audit_event() {
+    let t0 = 1_700_000_000_000;
+    let clock = TestClock::new(t0);
+    let ledger = retention_ledger(&clock).await;
+    let outcome = admit_one(&ledger, "app", "stale-audit", b"stale-audit-body", "dest-a").await;
+    lease_and_record(
+        &ledger,
+        &outcome.deliveries[0].id,
+        "worker-1",
+        AttemptOutcome::Accepted {
+            http_status: 200,
+            provider_id: None,
+        },
+    )
+    .await;
+
+    clock.advance(91 * 86_400_000);
+    let batch = ledger.export_archive(clock.now(), 10).await.unwrap();
+    assert_eq!(batch.notifications.len(), 1);
+
+    // A later audit event (notification record itself unchanged) makes
+    // the exported audit slice stale: exact comparison must refuse.
+    ledger
+        .append_audit_event(
+            "op:alice",
+            "operator_note",
+            Some(&outcome.notification_id),
+            serde_json::json!({"note": "checked after export"}),
+        )
+        .await
+        .unwrap();
+    let err = ledger
+        .prune_archived(&batch, &batch.digest, "op:alice")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "archive_stale");
+    assert!(
+        ledger
+            .get_notification(&outcome.notification_id)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn metadata_retention_protects_idempotency_window() {
+    let t0 = 1_700_000_000_000;
+    let clock = TestClock::new(t0);
+    let ledger = retention_ledger(&clock).await;
+    let outcome = admit_one(&ledger, "app", "ret-1", b"ret-body", "dest-a").await;
+    lease_and_record(
+        &ledger,
+        &outcome.deliveries[0].id,
+        "worker-1",
+        AttemptOutcome::Accepted {
+            http_status: 200,
+            provider_id: None,
+        },
+    )
+    .await;
+
+    // A far-future caller cutoff cannot widen eligibility past the
+    // 90-day metadata retention floor.
+    clock.set(t0 + 86_400_000);
+    let early = ledger
+        .export_archive(t0 + 10 * 365 * 86_400_000, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        early.notifications,
+        [] as [vaelsend_ledger::NotificationRecord; 0]
+    );
+
+    clock.set(t0 + 91 * 86_400_000);
+    let batch = ledger.export_archive(clock.now(), 10).await.unwrap();
+    assert_eq!(batch.notifications.len(), 1);
+
+    // Prune independently enforces the floor even for a hand-built
+    // batch whose cutoff was widened (with a recomputed digest).
+    let mut future = batch.clone();
+    future.eligible_before_ms = t0 + 10 * 365 * 86_400_000;
+    future.digest = future.compute_digest();
+    clock.set(t0 + 86_400_000);
+    let err = ledger
+        .prune_archived(&future, &future.digest, "op:alice")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "archive_ineligible");
+    assert!(
+        ledger
+            .get_notification(&outcome.notification_id)
+            .await
+            .is_ok()
     );
 }
