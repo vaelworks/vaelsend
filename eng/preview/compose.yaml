@@ -1,0 +1,178 @@
+# VaelSend preview stack (Atlas test-hosting-vms.md, Traefik recipe 2).
+#
+# Shape of the deployment — read eng/preview/README.md before using:
+#
+#   Traefik (host stack, websecure + wildcard TLS)
+#     -> vaelsend-server container IP :8081   [nginx proxy, this file]
+#          -> static UI (baked into the proxy image)
+#          -> allowlisted /v1/admin/* only -> 127.0.0.1:8080 (Rust)
+#
+# The proxy shares the server's network namespace
+# (network_mode: service:vaelsend-server), so the Rust process stays
+# loopback-bound exactly as its config requires while the proxy can
+# still reach it on loopback. Nothing publishes a host port.
+#
+# Required operator environment (see .env.example; derive, never commit):
+#   VAELSEND_PREVIEW_HOST     vaelsend.<traefik domainApex> via eng/vars
+#   VAELSEND_CONFIG_FILE      path staged by system-admin (contents unread here)
+#   VAELSEND_SECRETS_DIR      read-only dir of token/key files referenced
+#                             from the TOML (separate from the TOML itself)
+#   VAELSEND_RUNTIME_IMAGE    debian:trixie-slim@sha256:<digest>
+#   VAELSEND_PROXY_IMAGE      nginx:1.28-alpine@sha256:<digest>
+
+name: vaelsend-preview
+
+x-preview-logging: &preview-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  vaelsend-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+      args:
+        VAELSEND_RUNTIME_IMAGE: ${VAELSEND_RUNTIME_IMAGE:?set-to-digest-pinned-debian-trixie-slim-ref}
+    image: vaelsend-server:preview
+    container_name: vaelsend-preview-server
+    restart: unless-stopped
+    # Budget split (total <= 512 MiB / 0.5 CPU in every configuration):
+    # server 256 MiB/0.30 + proxy 128 MiB/0.10 = 384 MiB/0.40 by default;
+    # the opt-in synthetic fixture adds 128 MiB/0.10 = 512 MiB/0.50.
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.3
+    pids_limit: 64
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - vaelsend_data:/data
+      # Referenced secret files (auth token, any url/header files) live in
+      # this operator-provisioned directory, mounted read-only SEPARATELY
+      # from the TOML secret file below. It is a subdirectory of the
+      # config directory (/run/secrets) because the server resolves
+      # *_file references relative to the config directory, e.g.
+      # token_file = "vaelsend-secrets/auth-token". Provisioned by
+      # system-admin; this repo names only the directory path.
+      - "${VAELSEND_SECRETS_DIR:?provision-read-only-secrets-dir-by-path-only}:/run/secrets/vaelsend-secrets:ro"
+    secrets:
+      - source: vaelsend_config
+        target: vaelsend.toml
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+    # Traefik labels sit on THIS container — the network-namespace owner —
+    # and point at port 8081, where the proxy listens in the same
+    # namespace. (With network_mode: service:*, the sidecar has no network
+    # endpoint of its own for the Docker provider to discover; the shared
+    # endpoint belongs to this container.) The Rust process itself listens
+    # on loopback:8080 only and cannot be reached via this IP.
+    # NO router-level tls label: any tls key on this router would
+    # replace the websecure wildcard certificate inherited from the
+    # entrypoint and fall back to the TRAEFIK DEFAULT CERT (runbook warning).
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-proxy"
+      - "traefik.http.routers.vaelsend-preview.rule=Host(`${VAELSEND_PREVIEW_HOST:?derive-vaelsend-host-via-eng-vars}`)"
+      - "traefik.http.routers.vaelsend-preview.entrypoints=websecure"
+      - "traefik.http.services.vaelsend-preview.loadbalancer.server.port=8081"
+    networks:
+      - traefik-proxy
+    logging: *preview-logging
+
+  vaelsend-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.proxy
+      args:
+        VAELSEND_PROXY_IMAGE: ${VAELSEND_PROXY_IMAGE:?set-to-digest-pinned-nginx-alpine-ref}
+    image: vaelsend-proxy:preview
+    container_name: vaelsend-preview-proxy
+    restart: unless-stopped
+    # Same namespace as the Rust server: the proxy's loopback IS the
+    # server's loopback. It declares no networks and no Traefik labels
+    # of its own (see the vaelsend-server label comment).
+    network_mode: service:vaelsend-server
+    depends_on:
+      - vaelsend-server
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.1
+    pids_limit: 32
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    healthcheck:
+      # Internal loopback listener only; proves the proxy process is up.
+      # It does not prove Rust readiness (see README namespace probes).
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8082/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging: *preview-logging
+
+  # Optional synthetic destination fixture (profile: synthetic).
+  # Shares the namespace and binds loopback:18081 only, so the server's
+  # synthetic destinations can be http://127.0.0.1:18081/... without any
+  # real provider being contacted. Off by default; enabling it brings
+  # the stack to exactly the 512 MiB / 0.5 CPU ceiling. Its stdout can
+  # contain captured request bodies, so its logging driver is `none`.
+  vaelsend-fixture:
+    profiles:
+      - synthetic
+    build:
+      context: .
+      dockerfile: Dockerfile.fixture
+      args:
+        VAELSEND_RUNTIME_IMAGE: ${VAELSEND_RUNTIME_IMAGE:?set-to-digest-pinned-debian-trixie-slim-ref}
+    image: vaelsend-fixture:preview
+    container_name: vaelsend-preview-fixture
+    restart: "no"
+    network_mode: service:vaelsend-server
+    depends_on:
+      - vaelsend-server
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.1
+    pids_limit: 32
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    logging:
+      driver: "none"
+
+# Operator config staged by system-admin before deploy. The path comes
+# from VAELSEND_CONFIG_FILE; the contents are never read by this repo's
+# tooling and never committed. Mounted read-only at
+# /run/secrets/vaelsend.toml, mode 0400, owned by the server uid.
+secrets:
+  vaelsend_config:
+    file: ${VAELSEND_CONFIG_FILE:?staged-by-system-admin-never-committed}
+
+volumes:
+  # Fixed name so rollback/cleanup can never guess the wrong volume.
+  # `docker compose down` without -v preserves it; see README rollback.
+  vaelsend_data:
+    name: vaelsend-preview-data
+
+networks:
+  traefik-proxy:
+    external: true
+    name: traefik-proxy

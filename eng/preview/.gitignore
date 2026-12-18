@@ -1,0 +1,6 @@
+# Staged deployment artifacts: built from the reviewed commit on the
+# operator host, baked into local images, and never committed here.
+artifacts/
+ui-build/
+.env
+.env.local

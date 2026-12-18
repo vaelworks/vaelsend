@@ -1,0 +1,54 @@
+# vaelsend-server preview image: prebuilt Linux binary on a pinned base.
+#
+# VAELSEND_RUNTIME_IMAGE is REQUIRED and must be a digest-pinned ref
+# (debian:trixie-slim@sha256:<digest> resolved at preflight; a mutable
+# tag alone is not accepted by the deployment gates in README.md).
+# trixie matches the Rust 1.100 builder glibc; do not downgrade to
+# bookworm-slim or the binary may fail to start.
+#
+# Runtime libraries verified against the 8affec6 manifests/lockfile:
+# reqwest is rustls (WebPKI roots bundled), there is no openssl/
+# native-tls, and no sqlite crates exist in the server/core manifests
+# or lockfile at that commit — so ca-certificates is belt-and-braces
+# for the current binary. libsqlite3-0 is included ahead of the durable
+# ledger adapter: if that wiring links a system rusqlite (non-bundled),
+# the binary needs libsqlite3.so.0 to exec at all. The build-time
+# `--help` smoke below (CLI `--help` verified at 8affec6 for both the
+# server and the fixture) fails the image build if any shared library
+# the staged binary needs is missing from this image.
+#
+# The binary is staged by the operator into artifacts/vaelsend-server
+# (built from the reviewed commit — see README "Staging artifacts").
+# It binds loopback only (127.0.0.1:8080); there is deliberately no
+# EXPOSE here, because nothing in this namespace is reachable from the
+# container IP except the proxy listener.
+
+ARG VAELSEND_RUNTIME_IMAGE
+FROM ${VAELSEND_RUNTIME_IMAGE}
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 vaelsend \
+ && useradd --system --uid 10001 --gid vaelsend \
+      --home-dir /data --shell /usr/sbin/nologin vaelsend \
+ && install -d -o vaelsend -g vaelsend -m 0750 /data
+
+COPY artifacts/vaelsend-server /usr/local/bin/vaelsend-server
+RUN chmod 0555 /usr/local/bin/vaelsend-server \
+ && /usr/local/bin/vaelsend-server --help >/dev/null
+
+USER 10001:10001
+
+# Persistence (history/queue store when the integrated build lands)
+# lives under /data on the named volume. At the eb63223 base the binary
+# writes nothing there yet; the mount is reserved, not decorative.
+# First-start ownership: on first use Docker initializes a FRESH named
+# volume by copying this directory's ownership/mode (10001:10001, 0750)
+# — so let Compose create the volume on first `up`; a volume pre-created
+# as root would mask that ownership and uid 10001 could not write
+# (see README first-start probes and remediation).
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/local/bin/vaelsend-server", "--config", "/run/secrets/vaelsend.toml", "--bind", "127.0.0.1:8080"]
+STOPSIGNAL SIGTERM

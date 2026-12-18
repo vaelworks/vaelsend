@@ -1,0 +1,322 @@
+/**
+ * VaelSend preview preflight — STATIC checks only.
+ *
+ * This script never connects anywhere: no Docker, no SSH, no network,
+ * no provider. It validates the committed packaging in this directory
+ * (Compose shape, nginx allowlist, image pinning, resource budget,
+ * absence of host literals) so the gaps are caught before an operator
+ * ever touches the test VM. On-host capacity/route checks and the
+ * deployment itself are operator steps in README.md.
+ *
+ * Usage:
+ *   vjs eng/preview/preflight.vts                      static checks
+ *   vjs eng/preview/preflight.vts --require-artifacts  + staged binary/UI exist
+ *   vjs eng/preview/preflight.vts --with-fixture       + staged fixture binary
+ *   vjs eng/preview/preflight.vts --derive-host        resolve the preview host
+ *                                                      via Atlas eng/vars (local
+ *                                                      read only; prints the
+ *                                                      derived host for the
+ *                                                      operator terminal)
+ */
+
+import { createHash } from 'node:crypto';
+import { accessSync, constants, readFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+
+const PREVIEW_DIR = import.meta.dirname;
+
+let passes = 0;
+let failures = 0;
+
+function check(label: string, ok: boolean, detail = ''): void {
+  if (ok) {
+    passes += 1;
+    console.log(`ok   ${label}`);
+  } else {
+    failures += 1;
+    console.log(`FAIL ${label}${detail ? ` — ${detail}` : ''}`);
+  }
+}
+
+function readPreviewFile(name: string): string | null {
+  try {
+    return readFileSync(join(PREVIEW_DIR, name), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function occurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
+
+function isExecutableFile(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isElfBinary(path: string): boolean {
+  try {
+    const head = readFileSync(path);
+    return head.length > 4 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46;
+  } catch {
+    return false;
+  }
+}
+
+function sha256OfFile(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+function countFiles(dir: string): number {
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    total += entry.isDirectory() ? countFiles(join(dir, entry.name)) : 1;
+  }
+  return total;
+}
+
+const TEXT_FILES = [
+  'compose.yaml',
+  'nginx.conf',
+  'Dockerfile.server',
+  'Dockerfile.proxy',
+  'Dockerfile.fixture',
+  'README.md',
+  '.env.example',
+] as const;
+
+function staticChecks(): void {
+  const texts = new Map<string, string>();
+  for (const name of TEXT_FILES) {
+    const text = readPreviewFile(name);
+    check(`file present: ${name}`, text !== null);
+    if (text !== null) texts.set(name, text);
+  }
+  const compose = texts.get('compose.yaml') ?? '';
+  const nginx = texts.get('nginx.conf') ?? '';
+  const dockerServer = texts.get('Dockerfile.server') ?? '';
+  const readme = texts.get('README.md') ?? '';
+
+  // --- hygiene: loopback literals only, no floating tags, no escalation --
+  for (const [name, text] of texts) {
+    const ips = text.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) ?? [];
+    check(`${name}: only loopback address literals`, ips.every((ip) => ip === '127.0.0.1'), ips.filter((ip) => ip !== '127.0.0.1').join(', '));
+    check(`${name}: no floating image tag`, !text.includes(':latest'));
+    check(`${name}: no privilege-escalation command`, !/(^|\s)sudo\s/.test(text));
+  }
+
+  // --- Compose shape ------------------------------------------------------
+  check('compose: no published ports', !/^\s*ports\s*:/m.test(compose));
+  check('compose: proxy shares server namespace', compose.includes('network_mode: service:vaelsend-server'));
+  check('compose: Traefik labels on namespace owner, proxy port 8081',
+    compose.includes('traefik.http.services.vaelsend-preview.loadbalancer.server.port=8081'));
+  check('compose: websecure entrypoint', compose.includes('traefik.http.routers.vaelsend-preview.entrypoints=websecure'));
+  check('compose: traefik-proxy network selected',
+    compose.includes('traefik.docker.network=traefik-proxy') && compose.includes('external: true'));
+  check('compose: NO router tls label (wildcard inherited)', !compose.includes('routers.vaelsend-preview.tls'));
+  check('compose: preview host required from env', compose.includes('${VAELSEND_PREVIEW_HOST:?'));
+  check('compose: config file path required from env', compose.includes('${VAELSEND_CONFIG_FILE:?'));
+  check('compose: secrets directory required from env, read-only, config-dir subdirectory',
+    compose.includes('${VAELSEND_SECRETS_DIR:?') && occurrences(compose, '/run/secrets/vaelsend-secrets:ro') === 1);
+  check('compose: runtime image digest required from env', compose.includes('${VAELSEND_RUNTIME_IMAGE:?'));
+  check('compose: proxy image digest required from env', compose.includes('${VAELSEND_PROXY_IMAGE:?'));
+  check('compose: named volume vaelsend-preview-data', compose.includes('name: vaelsend-preview-data'));
+  check('compose: server config secret mounted read-only as uid 10001',
+    compose.includes('source: vaelsend_config') && compose.includes('uid: "10001"') && compose.includes('mode: 0400'));
+  check('compose: server memory cap 256m', compose.includes('mem_limit: 256m') && compose.includes('memswap_limit: 256m'));
+  check('compose: proxy memory cap 128m', compose.includes('mem_limit: 128m') && compose.includes('memswap_limit: 128m'));
+  check('compose: CPU split 0.3 + 0.1 (+0.1 fixture profile)',
+    compose.includes('cpus: 0.3') && occurrences(compose, 'cpus: 0.1') === 2);
+  check('compose: fixture is opt-in profile only', compose.includes('profiles:') && compose.includes('- synthetic'));
+  check('compose: read-only rootfs on every service', occurrences(compose, 'read_only: true') === 3);
+  check('compose: fixture logging driver none', compose.includes('driver: "none"'));
+
+  // --- Server image ---------------------------------------------------------
+  check('server image: loopback bind 127.0.0.1:8080', dockerServer.includes('"--bind", "127.0.0.1:8080"'));
+  check('server image: libsqlite3-0 installed for ledger readiness', dockerServer.includes('libsqlite3-0'));
+  check('server image: build-time --help smoke (verified at 8affec6)', dockerServer.includes('--help'));
+  check('server image: runs as uid 10001', dockerServer.includes('USER 10001:10001'));
+  check('server image: /data owned 10001:10001 mode 0750 for first-start volume copy-up',
+    dockerServer.includes('install -d -o vaelsend -g vaelsend -m 0750 /data'));
+
+  // --- nginx: listeners, logging, CSP ---------------------------------------
+  check('nginx: edge listener 8081', nginx.includes('listen 8081;'));
+  check('nginx: internal loopback listener 127.0.0.1:8082', nginx.includes('listen 127.0.0.1:8082;'));
+  check('nginx: access logging off', nginx.includes('access_log off;'));
+  check('nginx: no log_format (Authorization can never be logged)', !nginx.includes('log_format'));
+  check('nginx: CSP comment documents externalized bootstrap (9125ec9)',
+    nginx.includes('externalizes the SvelteKit bootstrap'));
+  check('nginx: strict CSP, no inline/eval escape hatches',
+    nginx.includes("default-src 'self'") && nginx.includes("object-src 'none'") && nginx.includes("frame-ancestors 'none'")
+    && !nginx.includes('unsafe-inline') && !nginx.includes('unsafe-eval'));
+  check('nginx: doubled slashes not normalized into allowlist', nginx.includes('merge_slashes off;'));
+
+  // --- nginx: admin allowlist is exactly the reviewed route set -------------
+  const exactGetPaths = [
+    '/v1/admin/session',
+    '/v1/admin/history',
+    '/v1/admin/queue',
+    '/v1/admin/providers',
+    '/v1/admin/destinations',
+    '/v1/admin/templates',
+    '/v1/admin/audit',
+  ];
+  for (const path of exactGetPaths) {
+    check(`nginx: exact GET allowlisted ${path}`, nginx.includes(`location = ${path} {`));
+  }
+  check('nginx: retention exact route allows GET|PUT',
+    nginx.includes('location = /v1/admin/retention {') && nginx.includes('if ($request_method !~ ^(GET|PUT)$)'));
+  check('nginx: queue replay POST route', nginx.includes('/v1/admin/queue/[A-Za-z0-9][A-Za-z0-9._~-]{0,127}/replay$'));
+  check('nginx: providers|destinations|templates PUT route',
+    nginx.includes('/v1/admin/(providers|destinations|templates)/[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'));
+  check('nginx: /v1/ catch-all refuses everything else', nginx.includes('location /v1/ { return 404; }'));
+  check('nginx: /up refused on edge listener', nginx.includes('location = /up { return 404; }'));
+  check('nginx: /v1/notifications is never proxied', !nginx.includes('location = /v1/notifications'));
+
+  const regexLocationLines = nginx
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('location ~'));
+  check('nginx: regex locations with quantifier braces are quoted (parse-safe)',
+    regexLocationLines.filter((line) => line.includes('{0,')).every((line) => line.includes('~ "'))
+    && nginx.includes('location ~ "^/v1/admin/queue/')
+    && nginx.includes('location ~ "^/v1/admin/(providers|destinations|templates)/'));
+
+  const proxyPassLines = nginx
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('proxy_pass'));
+  check('nginx: exactly 10 proxied locations, all to loopback Rust',
+    proxyPassLines.length === 10 && proxyPassLines.every((line) => line === 'proxy_pass http://127.0.0.1:8080;'),
+    `found ${proxyPassLines.length} proxy_pass lines`);
+  check('nginx: every proxied location requires Authorization header',
+    occurrences(nginx, 'if ($http_authorization = "")') === 10);
+  check('nginx: Authorization forwarded opaquely on every proxied location',
+    occurrences(nginx, 'proxy_set_header Authorization $http_authorization;') === 10);
+  check('nginx: no other upstream referenced', !/proxy_pass\s+https?:\/\/(?!127\.0\.0\.1:8080;)/.test(nginx));
+
+  // --- docs carry the operator caveats --------------------------------------
+  check('docs: secrets directory separate from TOML (path references only)',
+    readme.includes('VAELSEND_SECRETS_DIR') && readme.includes('/run/secrets/vaelsend-secrets'));
+  check('docs: first-start volume write probe documented', readme.includes('test -w /data'));
+  check('docs: compose file-secret uid/gid/mode caveat documented', readme.includes('uid/gid/mode'));
+  check('docs: mount readability probes documented', readme.includes('test -r /run/secrets/vaelsend.toml'));
+  check('docs: applications-mode identities (preview-admin no-send + preview-sender synthetic-only)',
+    readme.includes('mode = "applications"') && readme.includes('[[auth.applications]]')
+    && readme.includes('preview-admin') && readme.includes('preview-sender')
+    && readme.includes('no `send` scope'));
+  check('docs: no legacy bearer-mode example remains', !readme.includes('mode = "bearer"'));
+  check('docs: CSP documents externalized bootstrap (9125ec9)', readme.includes('externalized bootstrap'));
+}
+
+function artifactChecks(withFixture: boolean): void {
+  const serverBin = join(PREVIEW_DIR, 'artifacts', 'vaelsend-server');
+  check('artifact: vaelsend-server staged and executable', isExecutableFile(serverBin));
+  check('artifact: vaelsend-server is a Linux ELF binary', isElfBinary(serverBin));
+  if (isElfBinary(serverBin)) {
+    console.log(`ok   artifact: vaelsend-server sha256 ${sha256OfFile(serverBin)}`);
+    passes += 1;
+  }
+  if (withFixture) {
+    const fixtureBin = join(PREVIEW_DIR, 'artifacts', 'fixture_receiver');
+    check('artifact: fixture_receiver staged and executable', isExecutableFile(fixtureBin));
+    check('artifact: fixture_receiver is a Linux ELF binary', isElfBinary(fixtureBin));
+    if (isElfBinary(fixtureBin)) {
+      console.log(`ok   artifact: fixture_receiver sha256 ${sha256OfFile(fixtureBin)}`);
+      passes += 1;
+    }
+  }
+  const uiIndex = join(PREVIEW_DIR, 'ui-build', 'index.html');
+  let uiOk = false;
+  let uiFiles = 0;
+  try {
+    uiOk = statSync(uiIndex).isFile() && statSync(uiIndex).size > 0;
+    uiFiles = countFiles(join(PREVIEW_DIR, 'ui-build'));
+  } catch {
+    uiOk = false;
+  }
+  check('artifact: static UI staged (ui-build/index.html present)', uiOk);
+  if (uiOk) console.log(`ok   artifact: ui-build file count ${uiFiles}`);
+}
+
+type TraefikVmShape = {
+  role?: unknown;
+  domainApex?: unknown;
+  ramGb?: unknown;
+  diskGb?: unknown;
+};
+
+async function deriveHost(): Promise<void> {
+  const workDir = process.env.NEOTALES_WORK_DIR ?? join(homedir(), 'work');
+  const varsUrl = pathToFileURL(join(workDir, 'atlas', 'eng', 'vars', 'index.ts')).href;
+  let requireHosts: unknown;
+  try {
+    const mod = (await import(varsUrl)) as { requireHosts?: unknown };
+    requireHosts = mod.requireHosts;
+  } catch {
+    check('derive-host: Atlas eng/vars importable', false, 'point NEOTALES_WORK_DIR at the work root holding the atlas checkout');
+    return;
+  }
+  if (typeof requireHosts !== 'function') {
+    check('derive-host: requireHosts exported by eng/vars', false);
+    return;
+  }
+  let traefik: TraefikVmShape | undefined;
+  try {
+    const hosts = (requireHosts as () => { hostingTestVms?: { traefik?: TraefikVmShape } })();
+    traefik = hosts?.hostingTestVms?.traefik;
+  } catch {
+    check('derive-host: eng/vars readable on this machine', false, 'internal vars unavailable; ask the operator with a readable atlas checkout');
+    return;
+  }
+  const apex = typeof traefik?.domainApex === 'string' ? traefik.domainApex : '';
+  const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const apexOk = apex !== '' && !apex.startsWith('*.') && apex.split('.').every((label) => dnsLabel.test(label));
+  check('derive-host: traefik domainApex is a plain DNS apex', apexOk);
+  if (!apexOk) return;
+  const host = `vaelsend.${apex}`;
+  console.log(`ok   derive-host: preview host ${host}`);
+  passes += 1;
+  if (typeof traefik?.ramGb === 'number' && typeof traefik?.diskGb === 'number') {
+    console.log(`ok   derive-host: traefik VM allocation ${traefik.ramGb} GiB RAM / ${traefik.diskGb} GB disk (from eng/vars)`);
+    passes += 1;
+  }
+}
+
+function printUsage(): void {
+  console.log([
+    'Usage: vjs eng/preview/preflight.vts [--require-artifacts] [--with-fixture] [--derive-host]',
+    '',
+    'Static validation only: no Docker, no network, no remote connections.',
+  ].join('\n'));
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  if (args.includes('--help') || args.includes('-h')) {
+    printUsage();
+    return;
+  }
+  staticChecks();
+  if (args.includes('--require-artifacts')) {
+    artifactChecks(args.includes('--with-fixture'));
+  }
+  if (args.includes('--derive-host')) {
+    await deriveHost();
+  }
+  console.log(`\npreflight: ${passes} passed, ${failures} failed`);
+  process.exit(failures > 0 ? 1 : 0);
+}
+
+main().catch((err: unknown) => {
+  console.error(`preflight failed unexpectedly: ${err instanceof Error ? err.message : 'unknown error'}`);
+  process.exit(1);
+});
