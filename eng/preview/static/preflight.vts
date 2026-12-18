@@ -121,6 +121,14 @@ function staticChecks(): void {
   check('dockerfile: runs as uid 101 (non-root)', dockerfile.includes('USER 101:101'));
   check('dockerfile: UI presence + nginx config verified at build',
     dockerfile.includes('test -s /usr/share/nginx/html/index.html') && dockerfile.includes('nginx -t'));
+  check('dockerfile: assets + config copied owned by uid 101, config read-only',
+    dockerfile.includes('COPY --chown=101:101 ui-build/') && dockerfile.includes('--chmod=0440 nginx.conf'));
+  check('dockerfile: in-image modes normalized (dirs 0550, files 0440), symlinks rejected',
+    dockerfile.includes('chmod 0550') && dockerfile.includes('chmod 0440') && dockerfile.includes('-type l'));
+  check('dockerfile: readability proven as USER 101:101 for config and every asset',
+    dockerfile.indexOf('USER 101:101') >= 0
+    && dockerfile.indexOf('USER 101:101') < dockerfile.indexOf('test -r /etc/nginx/nginx.conf')
+    && dockerfile.includes('test -r "$f"'));
 
   // --- nginx: static only, refuse all API/health on the edge --------------------
   check('nginx: no upstream proxying anywhere', !nginx.includes('proxy_pass'));
@@ -143,9 +151,10 @@ function staticChecks(): void {
   const immutableBlock = immutableStart >= 0
     ? nginx.slice(immutableStart, nginx.indexOf('\n        }', immutableStart))
     : '';
-  check('nginx immutable: one-year expires + immutable Cache-Control directive',
-    immutableBlock.includes('expires 1y;')
-    && immutableBlock.includes('add_header Cache-Control "public, max-age=31536000, immutable";'));
+  check('nginx immutable: single authoritative Cache-Control (immutable, one-year max-age, no expires duplicate)',
+    immutableBlock.includes('add_header Cache-Control "public, max-age=31536000, immutable";')
+    && !/^\s*expires\s/m.test(immutableBlock)
+    && occurrences(immutableBlock, 'add_header Cache-Control') === 1);
   check('nginx immutable: Cache-Control NOT applied to error responses (no always)',
     immutableBlock !== '' && !/add_header Cache-Control[^;]*\balways\b/.test(immutableBlock));
   check('nginx immutable: CSP/security headers preserved in location scope',
@@ -158,6 +167,10 @@ function staticChecks(): void {
   check('docs: system-admin-only root-run from protected staging',
     readme.includes('/etc/neotales/vaelsend-static') && readme.includes('0700') && readme.includes('root-run'));
   check('docs: no env file, non-secret exported params', readme.includes('no env file'));
+  check('docs: in-image permission normalization documented, no host chmod fix',
+    readme.includes('0550') && readme.includes('0440'));
+  check('docs: pre-cutover isolated smoke for every hashed asset',
+    readme.includes('Pre-cutover isolated') && readme.includes('every hashed asset'));
   check('docs: versioned secret-free context with pre-build gate',
     readme.includes('build-<reviewed-revision>') && readme.includes('find . -type f | sort'));
   check('docs: baseline verification documented', readme.includes('Baseline (before deploy)'));

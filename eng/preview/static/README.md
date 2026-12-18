@@ -66,7 +66,7 @@ Properties:
 | File | Purpose |
 |---|---|
 | `compose.yaml` | The single static service: Traefik labels, caps, healthcheck. No secrets, volumes, or env file. |
-| `Dockerfile.static` | Static assets on digest-pinned `nginx:1.28-alpine`, uid 101, build-time UI + config verification. |
+| `Dockerfile.static` | Static assets on digest-pinned `nginx:1.28-alpine`, uid 101; in-image normalization (dirs `0550`, files `0440`, symlinks rejected) plus a uid-101 readability proof for the config and every asset at build. |
 | `nginx.conf` | Asset serving only: strict CSP, immutable caching, refusal of all `/v1`, `/v1/*`, and health paths on the edge. |
 | `.dockerignore` | Deny-by-default context: permits only `Dockerfile.static`, `nginx.conf`, and `ui-build/` assets. |
 | `preflight.vts` | Static validator (VaelJS) for this packaging: no Docker, no network, no credentials. |
@@ -76,7 +76,7 @@ Properties:
 | Request | Result |
 |---|---|
 | `GET`/`HEAD` static assets, SPA routes | `200` from `ui-build/` |
-| `GET`/`HEAD /_app/immutable/*` | `200`, `Cache-Control: immutable`, 1y expiry |
+| `GET`/`HEAD /_app/immutable/*` | `200`, single `Cache-Control: public, max-age=31536000, immutable` header (one-year lifetime, no duplicate max-age) |
 | `GET /index.html` (and SPA fallback) | `200`, `Cache-Control: no-cache`, full security headers |
 | any method on `/v1` or `/v1/*` (incl. `/v1/notifications`, `/v1/admin/*`) | `404` at the edge proxy — refused, never forwarded |
 | `/up`, `/health`, `/healthz` on the edge listener | `404` |
@@ -192,6 +192,41 @@ sudo docker compose up -d
 
 Re-running `up -d` unchanged is the no-op check: containers must
 report already running/healthy, not a second application.
+
+## Pre-cutover isolated smoke (mandatory)
+
+The previous static deployment was rolled back: the root page
+served, but hashed assets failed — nested staging directories
+arrived root:root `0750`, which the uid-101 workers could not
+traverse. Host permissions are never the fix (do not chmod host
+staging trees); the image now normalizes ownership/modes itself
+(dirs `0550`, files `0440`, symlinks rejected) and proves
+readability as uid 101 at build. Before any edge exposure, prove
+the built image alone serves every hashed asset in isolation —
+real nginx, loopback-only publish, no Traefik labels, not on any
+proxy network:
+
+```bash
+sudo docker run --rm -d --name vaelsend-static-smoke \
+  -p 127.0.0.1:18081:8081 vaelsend-static:preview
+ok=1
+for asset in $(sudo docker exec vaelsend-static-smoke \
+    find /usr/share/nginx/html/_app -type f \
+    | sed 's|/usr/share/nginx/html||'); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081$asset")
+  [ "$code" = 200 ] || { echo "FAIL $asset -> $code"; ok=0; }
+done
+curl -sI http://127.0.0.1:18081/<one-immutable-asset-path> | grep -i '^cache-control:'
+sudo docker rm -f vaelsend-static-smoke
+test "$ok" = 1
+```
+
+Gate: **every** hashed asset returns `200` from the isolated
+container before the edge is touched, and the spot-checked response
+carries exactly one Cache-Control line
+(`public, max-age=31536000, immutable`) — no duplicate max-age.
+Any failure means do not deploy; fix the image/context, never
+host permissions.
 
 ## Verification (isolated access)
 
