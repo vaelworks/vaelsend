@@ -1,0 +1,171 @@
+@import "@fontsource/ibm-plex-sans/latin-400.css";
+@import "@fontsource/ibm-plex-sans/latin-500.css";
+@import "@fontsource/ibm-plex-sans/latin-600.css";
+@import "@fontsource/ibm-plex-sans/latin-700.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/latin-500.css";
+@import "@fontsource/jetbrains-mono/latin-600.css";
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn-svelte/tailwind.css";
+
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+@theme inline {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-background: var(--vael-bg-canvas);
+  --color-foreground: var(--vael-text-primary);
+  --color-card: var(--vael-bg-surface);
+  --color-card-foreground: var(--vael-text-primary);
+  --color-popover: var(--vael-bg-elevated);
+  --color-popover-foreground: var(--vael-text-primary);
+  --color-primary: var(--vael-accent-solid);
+  --color-primary-foreground: var(--vael-text-on-accent);
+  --color-secondary: var(--vael-bg-elevated);
+  --color-secondary-foreground: var(--vael-text-primary);
+  --color-muted: var(--vael-bg-elevated);
+  --color-muted-foreground: var(--vael-text-muted);
+  --color-accent: var(--vael-accent-tint);
+  --color-accent-foreground: var(--vael-text-primary);
+  --color-destructive: var(--vael-status-danger);
+  --color-destructive-foreground: var(--vael-status-danger-on-tint);
+  --color-border: var(--vael-border-default);
+  --color-input: var(--vael-border-control);
+  --color-ring: var(--vael-focus-ring);
+
+  /* Chart slots: warm red, emerald, amber, indigo, purple */
+  --color-chart-1: #b42318;
+  --color-chart-2: #027a48;
+  --color-chart-3: #b54708;
+  --color-chart-4: #3538cd;
+  --color-chart-5: #6941c6;
+
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 4px);
+  --radius-xl: calc(var(--radius) + 6px);
+}
+
+/*
+ * VaelSend signature: white canvas, ink type, compact graphite nav,
+ * warm-red accent. Graphite lives in --vael-bg-nav; the canvas stays
+ * white so tables and the volume chart read as paper, not chrome.
+ */
+:root {
+  font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  color-scheme: light;
+  --radius: 0.375rem;
+
+  --vael-bg-canvas: #ffffff;
+  --vael-bg-surface: #ffffff;
+  --vael-bg-elevated: #f4f4f5;
+  --vael-bg-sunken: #fafafa;
+  --vael-bg-scrim: #17171766;
+  --vael-bg-nav: #232326;
+  --vael-bg-nav-hover: #2e2e33;
+  --vael-bg-nav-active: #3a3a40;
+
+  --vael-border-subtle: #ececec;
+  --vael-border-default: #d9d9de;
+  --vael-border-strong: #b8b8bf;
+  --vael-border-control: #a1a1aa;
+
+  --vael-text-primary: #171717;
+  --vael-text-secondary: #3f3f46;
+  --vael-text-muted: #5f5f68;
+  --vael-text-nav: #e4e4e7;
+  --vael-text-nav-muted: #a1a1aa;
+
+  --vael-accent-solid: #b42318;
+  --vael-accent-hover: #912018;
+  --vael-accent-text: #b42318;
+  --vael-accent-tint: #fef3f2;
+  --vael-text-on-accent: #ffffff;
+  --vael-focus-ring: #b42318;
+  --vael-house-purple: #6d28d9;
+
+  --vael-status-success: #027a48;
+  --vael-status-success-tint: #ecfdf3;
+  --vael-status-success-on-tint: #054f31;
+  --vael-status-warn: #b54708;
+  --vael-status-warn-tint: #fffaeb;
+  --vael-status-warn-on-tint: #7a2e0e;
+  --vael-status-danger: #b42318;
+  --vael-status-danger-tint: #fef3f2;
+  --vael-status-danger-on-tint: #7a271a;
+  --vael-status-info: #3538cd;
+  --vael-status-info-tint: #eef0ff;
+  --vael-status-info-on-tint: #232675;
+
+  --vael-font-mono:
+    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  accent-color: var(--vael-accent-solid);
+  background: var(--vael-bg-canvas);
+  color: var(--vael-text-primary);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+  html {
+    scroll-behavior: smooth;
+  }
+  body {
+    margin: 0;
+    min-width: 320px;
+    min-height: 100vh;
+    background: var(--vael-bg-canvas);
+    color: var(--vael-text-primary);
+  }
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+  button {
+    color: inherit;
+  }
+  :focus-visible {
+    outline: 2px solid var(--vael-focus-ring);
+    outline-offset: 2px;
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer components {
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 0;
+    z-index: 100;
+    padding: 0.5rem 1rem;
+    background: var(--vael-accent-solid);
+    color: var(--vael-text-on-accent);
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+  .skip-link:focus {
+    left: 0.5rem;
+    top: 0.5rem;
+  }
+}
