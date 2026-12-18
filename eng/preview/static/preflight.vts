@@ -139,7 +139,19 @@ function staticChecks(): void {
     nginx.includes('location = /health { return 404; }') && nginx.includes('location = /healthz { return 404; }'));
   check('nginx: notifications path never served',
     !nginx.includes('location = /v1/notifications') && !nginx.includes('location /v1/notifications'));
-  check('nginx: hashed immutable assets cached', nginx.includes('location /_app/immutable/') && nginx.includes('expires 1y;'));
+  const immutableStart = nginx.indexOf('location /_app/immutable/');
+  const immutableBlock = immutableStart >= 0
+    ? nginx.slice(immutableStart, nginx.indexOf('\n        }', immutableStart))
+    : '';
+  check('nginx immutable: one-year expires + immutable Cache-Control directive',
+    immutableBlock.includes('expires 1y;')
+    && immutableBlock.includes('add_header Cache-Control "public, max-age=31536000, immutable";'));
+  check('nginx immutable: Cache-Control NOT applied to error responses (no always)',
+    immutableBlock !== '' && !/add_header Cache-Control[^;]*\balways\b/.test(immutableBlock));
+  check('nginx immutable: CSP/security headers preserved in location scope',
+    immutableBlock.includes('add_header Content-Security-Policy')
+    && immutableBlock.includes('add_header X-Content-Type-Options')
+    && immutableBlock.includes('add_header Strict-Transport-Security'));
   check('nginx: SPA fallback is GET/HEAD only', nginx.includes('if ($request_method !~ ^(GET|HEAD)$)'));
 
   // --- docs carry the runbook invariants ----------------------------------------
