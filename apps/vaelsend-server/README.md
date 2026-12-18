@@ -30,7 +30,7 @@ naming a non-allowlisted destination get `403`. Absent `[auth]`
 preserves local trust (also sender-only as an actor). Reusable
 authorization lives in `auth` (`AuthConfig::authenticate_at` /
 `authorize_token` return an `Actor`; `Actor::require_scope` /
-`require_admin` guard future endpoints). Secret references resolve once
+`require_admin` guard the admin endpoints). Secret references resolve once
 at startup through a `SecretReferenceResolver` (`secrets` module):
 plain paths relative to the config directory, `vaelkeep:<name>` under
 the operator-projected `<config-dir>/vaelkeep/` mount (projected files
@@ -44,6 +44,22 @@ paths) go through an `AuditSink` (default: tracing); embedders pass a
 ledger sink via `build_application_with_audit` /
 `build_router_with_audit`. See the root README's Configuration section
 for the full rules.
+
+The `/v1/admin` API (`admin` handlers over the typed `AdminStore`
+interface in `admin_store`) serves session/history/queue/providers/
+destinations/templates/retention/audit reads, operator replay, and
+admin PUT edits by named reference only. Reads require a
+viewer/operator/admin role plus the `history` scope and are
+actor-scoped (explicit admins read wide) and bounded; replay requires
+operator+ and an allowlisted destination; edits require the `admin`
+role and scope. Sender/legacy/local actors are refused. Responses are
+`no-store`, cookieless, and CORS-free. No store implementation ships in
+production code: the binary fails admin endpoints closed with `503`
+until the durable ledger adapter is wired via
+`build_*_with_admin_store`; tests use a synthetic in-memory store.
+Secret files open non-blockingly on Unix (FIFO-safe) and VaelKeep
+mounted targets are containment-checked on the opened file (internal
+projected symlinks pass, escapes fail closed).
 
 Examples (all loopback, all safe to run):
 

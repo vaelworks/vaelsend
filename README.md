@@ -105,9 +105,10 @@ cargo run -p vaelsend-server --example send_notification -- --severity warning -
 Health check: `GET /up` (Laravel health route, `200` once serving; public
 even when bearer auth is enabled). The sample config above has no `[auth]`
 table, so no credential is needed; with bearer auth enabled, add
-`-H 'Authorization: Bearer <token>'` to the `curl` (and `--bearer-token
-<token>` to the example binary) or the call is rejected `401` before the
-body is examined.
+`-H 'Authorization: Bearer <token>'` to the `curl` or the call is rejected
+`401` before the body is examined. The example binary never takes a token
+on argv: pass `--bearer-token-file PATH` (or set
+`$VAELSEND_BEARER_TOKEN_FILE`) and it reads the credential from that file.
 
 ## API: `POST /v1/notifications`
 
@@ -168,6 +169,52 @@ endpoints should call.
 
 With no `[auth]` table there is no gate and no header is examined
 (local trust, as before).
+
+### Admin API (`/v1/admin`)
+
+Same-origin JSON endpoints for the admin console, all snake_case with
+`{ "items": [...] }` list envelopes and the same error envelope shape
+(admin errors use the console contract's messages, e.g. `401`
+`"Invalid or missing bearer token."`):
+
+- `GET /v1/admin/session` → `{actor, role}` (`role` ∈
+  `viewer|operator|admin`); `GET .../history`, `.../queue`,
+  `.../providers`, `.../destinations`, `.../templates`, `.../retention`,
+  `.../audit`; `POST .../queue/{id}/replay` → `202 {queue_id, status,
+  enqueued_at}`; `PUT .../providers/{id}`, `.../destinations/{id}`,
+  `.../templates/{id}`, `.../retention` (full replace, id in path).
+- Authorization is server-side and role **and** scope based: reads
+  require a viewer/operator/admin role plus the `history` scope;
+  replay requires operator+ plus `history` and an allowlisted
+  destination; edits require the `admin` role **and** `admin` scope.
+  Sender applications, the legacy bearer token, and local trust are
+  refused (`403`) everywhere in the admin API, `session` included.
+  Library guards are `Actor::require_scope` / `require_admin`.
+- Reads are actor-scoped and bounded: non-admin actors see only their
+  allowlisted destinations' history/queue/destinations, providers
+  referenced by visible destinations, and their own/destination-related
+  audit records; explicit admins (role + scope) read wide.
+  `?limit=` (1–500, default 100) and `?offset=` bound every list;
+  unknown/duplicate query parameters are `400`.
+- `PUT` bodies are strict JSON (≤64 KiB, `application/json`, no
+  duplicate keys, no unknown fields, no explicit `null`s). Providers,
+  destinations, and retention reference secrets **by name only**
+  (`credential_ref`/`routing_ref`/`archive_ref` such as
+  `vault:destinations/ops-alerts`): URLs, raw-secret shapes, and
+  traversal are `400`s, and no URL/header/secret is ever returned.
+  Templates validate placeholders (`{{name}}` balanced, declared
+  `variables` exactly matching body+subject) and refuse script content.
+  Unknown ids are `404 not_found`; conflicts are `409`.
+- Every admin response is `Cache-Control: no-store`, sets no cookies,
+  and grants no CORS headers (same-origin only — deploy the console
+  behind the same-origin proxy; the preview nginx allowlist already
+  routes exactly these paths). The bearer token travels only in the
+  `Authorization` header.
+- Data comes from a typed `AdminStore` (see [Configuration](#configuration)):
+  with no store wired — the shipped binary today, pending the durable
+  ledger adapter — every admin endpoint fails closed with
+  `503 admin_store_unavailable` after auth. Successful mutations are
+  recorded as audit records inside the store call.
 
 ### Fields
 
@@ -364,10 +411,21 @@ secrets arrive, projected as files by the operator's deployment
 tooling. No `VaelKeep` (or any other remote) API is called or assumed;
 a future remote source would implement the same resolver interface.
 Mount names cannot escape the mount (`..`, absolute, or backslash
-forms are rejected). File-backed resolution requires a regular UTF-8
-file of at most 4,096 bytes whose contents have exactly one trailing
-LF or CRLF stripped (editors add one; a second newline, a bare CR, a
-tab, or any other control character — or an empty file — is rejected).
+forms are rejected), and containment is enforced on the *opened file*:
+the canonicalized target must stay under the canonicalized mount root
+and the opened handle is revalidated against the mount before reading
+(Linux: `/proc/self/fd` target; other Unix: device/inode identity), so
+projected symlinks resolving *inside* the mount work while any symlink
+escape — final or intermediate — fails closed. File-backed resolution
+requires a regular UTF-8 file of at most 4,096 bytes whose contents
+have exactly one trailing LF or CRLF stripped (editors add one; a
+second newline, a bare CR, a tab, or any other control character — or
+an empty file — is rejected). On Unix, secret files are opened
+`O_RDONLY|O_NONBLOCK` and the opened handle must prove a regular file
+before anything is read, so a FIFO/device at a secret path is rejected
+promptly instead of blocking in `open(2)`; on non-Unix targets the
+open follows the platform's behaviour for special files (supported
+deployment is Unix/Linux).
 Unreadable, non-regular, oversized, non-UTF-8, or invalid secrets are
 startup errors whose messages name neither the reference nor the
 contents. `parse_config_str` has no resolver and rejects every file
@@ -390,6 +448,18 @@ implements `AuditSink` and passes it to `build_application_with_audit`
 / `build_router_with_audit`. VaelSend ships no ledger and writes no
 audit store itself.
 
+**Admin store.** `/v1/admin` data (history/queue projections,
+provider/destination/template/retention records, operational audit
+trail) lives behind the typed `AdminStore` interface
+(`vaelsend_server::AdminStore`, records in `admin_store`). The shipped
+binary wires **no** store yet, so admin endpoints fail closed with
+`503 admin_store_unavailable`; the durable ledger adapter is the
+handoff that implements `AdminStore` (applying actor-derived
+destination scopes and windows, and recording each mutation's audit
+record atomically with the mutation) and is wired via
+`build_*_with_admin_store`. Tests exercise the HTTP contract against a
+synthetic in-memory implementation that ships nowhere in production.
+
 Sends are bounded-concurrency but results always follow request order.
 
 ## Architecture & layout
@@ -397,7 +467,7 @@ Sends are bounded-concurrency but results always follow request order.
 | Path | What it is |
 |---|---|
 | `crates/vaelsend-core` | Transport-independent domain logic: strict parsing/validation, destination/delivery config validation, per-kind drivers with preference lists, preflight + bounded dispatch. No HTTP server code. |
-| `apps/vaelsend-server` | The `laravel-rust` application: routing, middleware, container-registered dispatcher, auth config, and audit sink; the `POST /v1/notifications` handler (authentication to an actor and the `send`-scope check before the raw body is read, destination allowlist after strict parsing, before dispatch); TOML config loading with startup-only secret resolution behind a replaceable resolver (local files and `VaelKeep` mounted references); loopback binary, loopback integration tests, and runnable examples. The workspace takes **no direct `axum` dependency** — handlers are Laravel handlers; `laravel::axum` is only the framework's re-export used for serving and the raw request type. |
+| `apps/vaelsend-server` | The `laravel-rust` application: routing, middleware, container-registered dispatcher, auth config, audit sink, and admin store handle; the `POST /v1/notifications` handler (authentication to an actor and the `send`-scope check before the raw body is read, destination allowlist after strict parsing, before dispatch) and the `/v1/admin` handlers (role+scope authorization, actor-scoped bounded reads, audited replay/edits by named reference, backed by the typed `AdminStore` interface — absent store fails closed); TOML config loading with startup-only secret resolution behind a replaceable resolver (local files and `VaelKeep` mounted references); loopback binary, loopback integration tests, and runnable examples. The workspace takes **no direct `axum` dependency** — handlers are Laravel handlers; `laravel::axum` is only the framework's re-export used for serving and the raw request type. |
 | `config.example.toml` | Sample operator config with fake local fixture endpoints. |
 | `eng/` | Repository gates (see `eng/README.md`). |
 
@@ -417,17 +487,19 @@ caller authentication with file-backed secrets (`token_file`, `url_file`,
 `header_files`); named application identities with overlapping credentials,
 expiry/revocation, roles/scopes, and per-app destination allowlists;
 replaceable secret resolvers (including `VaelKeep` mounted references);
-and sanitized audit events behind an `AuditSink` ledger interface.
+sanitized audit events behind an `AuditSink` ledger interface; and the
+`/v1/admin` API (session, actor-scoped history/queue/config/audit reads,
+authorized replay, named-reference admin edits) behind a typed
+`AdminStore` interface awaiting its durable ledger adapter.
 
 Planned channels (each a future driver kind selecting existing variants
 where honest): **email** (SMTP/SES — selects `email`/`html`), **push**
 (Web Push/APNs/FCM — selects `push`), **SMS**, **Telegram**, **Matrix**,
 **Mattermost / Rocket.Chat**, **Google Chat**, **ntfy / Gotify**,
 **PagerDuty / Opsgenie-style incident creation**, **syslog / MQTT**
-sinks. Also planned: history/admin endpoints behind the existing actor
-authorization guards (which already return the actor for those checks,
-including from async handlers), and the separate Alertmanager adapter
-protocol.
+sinks. Also planned: the durable `AdminStore` ledger adapter (history/
+queue/audit persistence behind the existing interface), and the separate
+Alertmanager adapter protocol.
 
 Not planned as silent conversions: a driver will only claim a format it
 can carry without loss (hence `html` stays unclaimed until an email

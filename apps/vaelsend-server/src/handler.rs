@@ -144,6 +144,29 @@ fn is_json_content_type(value: Option<&str>) -> bool {
     essence.eq_ignore_ascii_case("application/json")
 }
 
+/// Authenticates the request's bearer credential (if any) into an
+/// actor, without any endpoint-specific scope decision or auditing.
+/// Shared by the notification handler and the admin handlers, which map
+/// failures to their own uniform `401` shapes. Local trust examines no
+/// headers and yields the send-only local-trust actor.
+pub(crate) fn authenticate_actor_from_request(
+    auth: &AuthConfig,
+    request: &AxumRequest,
+) -> Result<Actor, AuthenticationFailure> {
+    if auth.is_enabled() {
+        match presented_credential(request) {
+            PresentedCredential::Absent => Err(AuthenticationFailure::Missing),
+            PresentedCredential::Malformed => Err(AuthenticationFailure::Malformed),
+            PresentedCredential::Duplicate => Err(AuthenticationFailure::Duplicate),
+            PresentedCredential::Token(token) => {
+                auth.authenticate_at(Some(&token), SystemTime::now())
+            }
+        }
+    } else {
+        auth.authenticate_at(None, SystemTime::now())
+    }
+}
+
 /// Authenticates the request and requires the `send` scope, emitting
 /// sanitized audit events along the way. On failure returns the
 /// response to send back: the uniform `401` for any authentication
@@ -156,17 +179,7 @@ fn authenticate_request(
     audit: &AuditSinkHandle,
     request: &AxumRequest,
 ) -> Result<Actor, Response> {
-    let now = SystemTime::now();
-    let authentication = if auth.is_enabled() {
-        match presented_credential(request) {
-            PresentedCredential::Absent => Err(AuthenticationFailure::Missing),
-            PresentedCredential::Malformed => Err(AuthenticationFailure::Malformed),
-            PresentedCredential::Duplicate => Err(AuthenticationFailure::Duplicate),
-            PresentedCredential::Token(token) => auth.authenticate_at(Some(&token), now),
-        }
-    } else {
-        auth.authenticate_at(None, now)
-    };
+    let authentication = authenticate_actor_from_request(auth, request);
     let actor = match authentication {
         Ok(actor) => actor,
         Err(reason) => {

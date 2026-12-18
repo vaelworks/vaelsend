@@ -8,13 +8,18 @@
 //! `config.example.toml` first.
 //!
 //! Usage:
-//! `cargo run -p vaelsend-server --example send_notification [--base URL] [--destinations a,b] [--title T] [--body B] [--severity S] [--tags a,b] [--bearer-token TOKEN]`
+//! `cargo run -p vaelsend-server --example send_notification [--base URL] [--destinations a,b] [--title T] [--body B] [--severity S] [--tags a,b] [--bearer-token-file PATH]`
 //!
-//! `--bearer-token` is only needed when the server was started with
-//! `[auth] mode = "bearer"`; with local trust (the sample config) no
-//! credential is sent.
+//! A bearer credential is read only from a file — `--bearer-token-file
+//! PATH`, or `$VAELSEND_BEARER_TOKEN_FILE` — never from argv, so the
+//! secret cannot leak through the process list or shell history. It is
+//! only needed when the server was started with credentials configured;
+//! with local trust (the sample config) no credential is sent.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const USAGE: &str = "usage: send_notification [--base URL] [--destinations a,b] [--title T] [--body B] [--severity S] [--tags a,b] [--bearer-token-file PATH]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -24,7 +29,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut body = "Build 42 is live.".to_owned();
     let mut severity: Option<String> = None;
     let mut tags: Option<String> = None;
-    let mut bearer_token: Option<String> = None;
+    let mut bearer_token_file: Option<PathBuf> =
+        std::env::var_os("VAELSEND_BEARER_TOKEN_FILE").map(PathBuf::from);
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -41,15 +47,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--body" => body = take("--body"),
             "--severity" => severity = Some(take("--severity")),
             "--tags" => tags = Some(take("--tags")),
-            "--bearer-token" => bearer_token = Some(take("--bearer-token")),
+            "--bearer-token-file" => {
+                bearer_token_file = Some(PathBuf::from(take("--bearer-token-file")));
+            }
             "--help" | "-h" => {
-                println!(
-                    "usage: send_notification [--base URL] [--destinations a,b] [--title T] [--body B] [--severity S] [--tags a,b] [--bearer-token TOKEN]"
-                );
+                println!("{USAGE}");
                 return Ok(());
             }
             _ => {
-                eprintln!("unknown argument: {arg}");
+                // Never echo the unknown argument: it might be a
+                // credential a caller mistakenly passed on the command line.
+                eprintln!("{USAGE}");
                 std::process::exit(2);
             }
         }
@@ -82,6 +90,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         payload["tags"] = serde_json::json!(tag_names);
     }
 
+    // The token comes only from its file (bounded, single-newline
+    // stripped, validated like a config token); errors are static and
+    // name neither the path nor the contents.
+    let bearer_token = match &bearer_token_file {
+        Some(path) => {
+            let raw = vaelsend_server::read_bounded_secret_file(Path::new(path))
+                .map_err(|_| std::io::Error::other("cannot read bearer token file"))?;
+            Some(vaelsend_server::BearerToken::new(raw).map_err(|_| {
+                std::io::Error::other("bearer token file contains an invalid token")
+            })?)
+        }
+        None => None,
+    };
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -89,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let url = format!("{}/v1/notifications", base.trim_end_matches('/'));
     let mut request = client.post(&url);
     if let Some(token) = &bearer_token {
-        request = request.header("authorization", format!("Bearer {token}"));
+        request = request.header("authorization", format!("Bearer {}", token.as_str()));
     }
     let response = request.json(&payload).send().await?;
     let status = response.status();
