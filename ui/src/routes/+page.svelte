@@ -45,6 +45,7 @@
     outcomeTotals,
     sumVolume,
   } from "$lib/analytics";
+  import { SIMULATION_ONLY } from "$lib/env";
   import { templateVariablesOf } from "$lib/templateVars";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import * as Button from "$lib/components/ui/button/index.js";
@@ -125,7 +126,9 @@
   let retentionDraft = $state<RetentionConfig | null>(null);
   let saving = $state(false);
 
-  const isSimulation = $derived(mode === "simulation");
+  // Simulation-only builds (VITE_SIMULATION_ONLY=true) never leave
+  // simulation mode: there is no Live tab and no live code path.
+  const isSimulation = $derived(SIMULATION_ONLY || mode === "simulation");
   const canEditNow = $derived(session !== null && canEdit(session.role));
   const canReplayNow = $derived(session !== null && canReplay(session.role));
   const volume = $derived(deriveVolume(historyItems));
@@ -218,16 +221,20 @@
   async function signIn(): Promise<void> {
     signInError = null;
     // Simulation never uses a token: there is no token field in that mode.
-    const token = mode === "live" ? tokenInput.trim() : "";
-    if (mode === "live" && !token) {
+    const effectiveMode: ClientMode = SIMULATION_ONLY ? "simulation" : mode;
+    const token = effectiveMode === "live" ? tokenInput.trim() : "";
+    if (effectiveMode === "live" && !token) {
       signInError =
         "Enter the bearer token for this session. It is kept in memory only and never stored.";
       return;
     }
     signingIn = true;
     try {
-      const next = createAdminClient({ mode, token: token || undefined });
-      if (mode === "simulation") {
+      const next = createAdminClient({
+        mode: effectiveMode,
+        token: token || undefined,
+      });
+      if (effectiveMode === "simulation") {
         next.setSimulationSession({ actor: "ops-lead@local", role: simRole });
       }
       const me = await next.getSession();
@@ -495,29 +502,33 @@
           </Card.Description>
         </Card.Header>
         <Card.Content class="flex flex-col gap-4">
-          <Tabs.Root
-            bind:value={mode}
-            onValueChange={() => (tokenInput = "")}
-            aria-label="Data source"
-          >
-            <Tabs.List class="w-full">
-              <Tabs.Trigger value="simulation" class="flex-1">
-                Simulation
-              </Tabs.Trigger>
-              <Tabs.Trigger value="live" class="flex-1">
-                Live API (/v1/admin)
-              </Tabs.Trigger>
-            </Tabs.List>
-          </Tabs.Root>
+          {#if !SIMULATION_ONLY}
+            <Tabs.Root
+              bind:value={mode}
+              onValueChange={() => (tokenInput = "")}
+              aria-label="Data source"
+            >
+              <Tabs.List class="w-full">
+                <Tabs.Trigger value="simulation" class="flex-1">
+                  Simulation
+                </Tabs.Trigger>
+                <Tabs.Trigger value="live" class="flex-1">
+                  Live API (/v1/admin)
+                </Tabs.Trigger>
+              </Tabs.List>
+            </Tabs.Root>
+          {/if}
 
           {#if isSimulation}
-            <p
-              class="text-secondary-foreground rounded-md border border-[var(--vael-border-default)] bg-[var(--vael-bg-sunken)] px-3 py-2 text-sm"
-              role="note"
-            >
-              <strong class="font-semibold">Simulation:</strong> sample data only.
-              Choose a role, then open the simulation. Nothing is sent to a provider.
-            </p>
+            {#if !SIMULATION_ONLY}
+              <p
+                class="text-secondary-foreground rounded-md border border-[var(--vael-border-default)] bg-[var(--vael-bg-sunken)] px-3 py-2 text-sm"
+                role="note"
+              >
+                <strong class="font-semibold">Simulation:</strong> sample data only.
+                Choose a role, then open the simulation. Nothing is sent to a provider.
+              </p>
+            {/if}
             <div class="flex flex-col gap-1.5">
               <Label for="sim-role">Simulation role</Label>
               <Select.Root type="single" bind:value={simRole}>
