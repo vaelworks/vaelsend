@@ -1,0 +1,256 @@
+# vaelsend-ledger
+
+The durable delivery ledger for VaelSend: a transport-independent Rust
+engine over SQLite, built on `neotales-dbapi` 0.1.2 +
+`neotales-dbapi-sqlite` 0.1.2 and migrated with `neotales-migration` /
+`neotales-migration-sqlite` 0.1.2 (no direct `rusqlite` dependency).
+It records what a notification relay admitted, attempted, and learned —
+transactionally, with idempotency, rate budgets, leases, bounded retries,
+circuit breakers, approved failover, dead letters, an audit timeline, and
+verified retention. It performs **no network I/O** and holds **no
+secrets**: the server keeps owning authentication, strict request
+validation, driver preflight, and sending.
+
+```toml
+[dependencies]
+vaelsend-ledger = { path = "crates/vaelsend-ledger" } # inside this workspace
+```
+
+## How it fits together
+
+```text
+server (future integration, not in this crate)
+  authenticate app ──► parse_notification (vaelsend-core)
+                   ──► Dispatcher::preflight  ──► PlannedDelivery list
+                   ──► Ledger::admit_sync / admit_async        (one tx)
+  per delivery:        Ledger::begin_attempt                    (lease, tx)
+                   ──► send (no tx held; server/core)
+                   ──► Ledger::record_attempt_result            (fenced tx)
+async worker:          list_due_deliveries ─► decrypt_payload (audited)
+                   ──► begin_attempt ──► send ──► record_attempt_result
+operator:              recover_expired_leases / reconcile_unknown /
+                       manual_replay / export_archive + prune_archived /
+                       prune_expired_payloads / prune_rate_counters
+```
+
+Key invariants, enforced in code and covered by tests:
+
+- **Admission is atomic and preflighted.** Idempotency lookup, circuit
+  checks, rate-budget charges, the notification row, its deliveries, and
+  the `admitted` audit event commit together or not at all. A rejected
+  batch (rate limit, circuit open, idempotency conflict) sends nothing
+  and stores no notification — commit/outcome-unknown aside, re-read with
+  `get_by_idempotency` before retrying.
+- **Sync means metadata only.** Sync admissions store destinations,
+  kinds, selected formats, severity, timestamps, safe outcome codes, and
+  bounded provider ids. There is no content column to leak (SQL CHECK),
+  and no stored content to replay later.
+- **Async means encrypted at rest, explicitly.** The caller supplies a
+  32-byte `PayloadKey` (resolved from a vault/KMS/env by the caller, never
+  stored); payloads are XChaCha20-Poly1305 ciphertexts bound by AAD to
+  notification id + app id + key-id label. Decryption writes an audit
+  event and fails closed if that write fails.
+- **Leases fence every send.** `begin_attempt` wins atomically (exactly
+  one concurrent claimant); results must quote the lease id within its
+  TTL. Expired leases recover to `unknown` — ambiguous outcomes are never
+  auto-retried, failed over, or replayed. An operator first reconciles
+  with `reconcile_unknown` (actor + reason, audited).
+- **Retries are bounded, jittered, and async-only.** Definitive
+  rejections (429 / 5xx except 501/505) retry with capped exponential
+  backoff + jitter, honoring provider retry-after, up to
+  `RetryPolicy::max_attempts` per cycle, then dead-letter. Accepted
+  deliveries are terminal — siblings are never re-sent.
+- **Failover is pre-approved and preflighted.** A `FailoverPlan`
+  (fallback alias/kind/format + approving operator) is recorded at
+  admission. It triggers only after a *definitive* rejection, or at
+  admission time when the primary circuit is open — never after an
+  ambiguous outcome.
+- **Circuits** open per destination after consecutive failures, admit
+  one half-open probe after the open duration, and close/reopen on its
+  outcome. Lease-expiry recovery does not count toward circuits.
+- **Retention is verified.** Payloads prune by expiry/retention first.
+  Metadata leaves only via `export_archive` (metadata-only batch with a
+  SHA-256 digest) + `prune_archived`, which re-verifies the digest and
+  re-checks eligibility inside the prune transaction — tampered or stale
+  archives delete nothing. `unknown` and non-terminal rows never prune.
+
+## Error codes
+
+`LedgerError::code()` / `http_status()` are stable for the future server
+adapter: `validation_failed` and friends (422), `idempotency_conflict`
+(409), `rate_limited` (429, with `retry_after_ms`), `circuit_open` (503),
+`not_found` (404), `lease_lost` / `invalid_transition` /
+`ambiguous_outcome` (409), `payload_unavailable` / `payload_expired` /
+`decryption_failed` / `archive_digest_mismatch` (422), `database_error` /
+`commit_outcome_unknown` (503). Messages never echo URLs, headers,
+bodies, key material, or database driver text.
+
+## Sync integration (server side, sketched)
+
+Authentication and strict validation stay in the server. The server
+maps its authenticated application identity to `app_id` (1–64 chars,
+matching the server's application-id bound) and its actor to the audit
+`actor`, retaining role/scope and per-app destination-allowlist checks
+server-side before admission — the ledger records the authenticated
+identity, it does not authenticate or authorize. The server
+builds one `PlannedDelivery` per preflighted destination, admits, then
+leases/sends/records per delivery. `Dispatcher` in `vaelsend-core`
+currently sends whole batches; the server-side glue it needs for this
+loop (a per-destination send entry point, or leasing the batch then
+recording each core result) is future server work — the ledger API below
+is the contract it will call.
+
+```rust,no_run
+use vaelsend_ledger::{
+    AdmissionRequest, AttemptOutcome, Ledger, LedgerConfig, PlannedDelivery,
+};
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+// Durable WAL + synchronous=FULL SQLite; migrations apply on open.
+let ledger = Ledger::open_sqlite("vaelsend-ledger.sqlite", LedgerConfig::default()).await?;
+
+// After auth + parse_notification + Dispatcher::preflight succeed:
+let planned = vec![
+    PlannedDelivery::new("ops-webhook", "webhook", "webhook")?,
+    PlannedDelivery::new("alerts-slack", "slack", "message")?,
+];
+let request = AdmissionRequest::new(
+    "my-app",                              // authenticated app scope
+    Some("caller-idempotency-key-1".into()),
+    &canonical_validated_request_bytes,    // only its fingerprint is stored
+    None,                                  // or Some(&fingerprint_key)
+    planned,
+)?;
+let admitted = ledger.admit_sync(request).await?; // atomic; see error codes
+
+for delivery in &admitted.deliveries {
+    let lease = ledger.begin_attempt(&delivery.id, "vaelsend-server-1", None).await?;
+    let result = send_one_to(&delivery.destination, &delivery.selected_format); // server-owned I/O
+    let outcome = AttemptOutcome::from_destination_result(&result, None);
+    ledger
+        .record_attempt_result(&lease.attempt_id, &lease.lease_id, outcome)
+        .await?;
+}
+# Ok(())
+# }
+# fn send_one_to(_dest: &str, _format: &str) -> vaelsend_core::DestinationResult { todo!() }
+# const canonical_validated_request_bytes: &[u8] = b"{}";
+```
+
+A repeated `(app_id, idempotency_key)` with the same fingerprint returns
+the stored outcome with `replayed = true` (current delivery statuses
+included) and dispatches nothing new; a different fingerprint is a 409
+conflict. Rate-limit and circuit rejections store no notification, so
+the same key can succeed after `retry_after_ms`.
+
+## Async / scheduled-job integration
+
+```rust,no_run
+use vaelsend_ledger::{
+    AsyncAdmission, Ledger, LedgerConfig, PayloadKey,
+};
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let ledger = Ledger::open_sqlite("vaelsend-ledger.sqlite", LedgerConfig::default()).await?;
+ledger.recover_expired_leases(100).await?; // startup crash recovery
+
+let key = PayloadKey::from_slice(&caller_resolved_key_bytes)?; // 32 bytes, never stored
+let admission = AsyncAdmission::new(
+    request_for_admission(),                 // as above
+    canonical_notification_bytes.to_vec(),   // encrypted, never stored raw
+    "keys/2026-q1",                          // public key-id label only
+)?.scheduled_at(due_at_ms).expires_at(expiry_ms);
+let admitted = ledger.admit_async(admission, &key).await?;
+
+// Worker loop:
+for due in ledger.list_due_deliveries(50).await? {
+    let plaintext = ledger
+        .decrypt_payload(&due.notification.id, &key, "keys/2026-q1", "worker-1")
+        .await?; // audited, fail-closed
+    // ... parse plaintext with vaelsend-core, preflight, lease, send,
+    //     record via begin_attempt / record_attempt_result ...
+    let _ = plaintext;
+}
+# Ok(())
+# }
+# fn request_for_admission() -> vaelsend_ledger::AdmissionRequest { todo!() }
+# const caller_resolved_key_bytes: [u8; 32] = [0; 32];
+# const canonical_notification_bytes: &[u8] = b"{}";
+# const due_at_ms: i64 = 0;
+# const expiry_ms: i64 = 0;
+```
+
+## Configuration
+
+`LedgerConfig` (all validated at construction): `budgets`
+(global/per-app/per-destination `RateBudget { limit, window_ms }`, limit
+0 disables), `retry_policy`, `circuit_policy`, `retention`
+(`metadata_retention_ms`, `payload_retention_ms`), optional
+`fingerprint_key` (16–64 bytes, HMAC-SHA256 fingerprints; never stored or
+`Debug`-printed — rotating it invalidates comparison with stored
+fingerprints, so rotate only with a retention boundary), and injectable
+`now_fn` / `random_fn` seams used by tests. Defaults: 600/min global,
+120/min per app, 60/min per destination; 3 attempts, 1s→60s backoff;
+circuit opens after 5 failures for 30s; payloads 7d, metadata 90d.
+
+## Retention runbook
+
+```rust,no_run
+use vaelsend_ledger::Ledger;
+
+# async fn example(ledger: &Ledger) -> Result<(), Box<dyn std::error::Error>> {
+ledger.prune_expired_payloads(500).await?;              // ciphertext first
+let batch = ledger.export_archive(cutoff_ms, 500).await?; // metadata only + digest
+// Host writes `batch` to its archive store and verifies restoration.
+ledger.prune_archived(&batch, &batch.digest, "op:alice").await?;
+ledger.prune_rate_counters(cutoff_ms, 500).await?;
+# Ok(())
+# }
+# const cutoff_ms: i64 = 0;
+```
+
+Pruning a notification also removes its idempotency record: after the
+retention window the same key may be reused as a fresh admission. That
+is deliberate — retention bounds how long replay protection lasts.
+
+## State machines
+
+- Notification: `admitted`/`scheduled` → `dispatching` → `completed`
+  (all effective deliveries accepted), `partial` (some accepted), `failed`
+  (none accepted), `unknown` (none accepted, some ambiguous),
+  `dead_letter` (none accepted/unknown, some dead-lettered).
+  Superseded (`failed_over`) primaries do not count against the outcome.
+- Delivery: `pending` → `leased` → `accepted` | `rejected` | `unknown` |
+  `dead_letter` (exhausted/expired) | `failed_over`; retries and manual
+  replays return `dead_letter`/`rejected`-cycle deliveries to `pending`
+  only as documented in the API.
+
+## Tests
+
+Offline, synthetic fixtures only (injected clock/randomness, temp-dir
+SQLite files, no network or credentials):
+
+```sh
+cargo test -p vaelsend-ledger
+cargo clippy -p vaelsend-ledger --all-targets -- -D warnings
+```
+
+Coverage includes persistence/reopen, concurrent claims and identical
+admissions collapsing to one, idempotency conflict/replay, every rate
+scope, lease fencing and crash recovery, retry backoff bounds and
+retry-after, circuit open/half-open, failover rules, dead-letter replay,
+payload encryption/expiry, audit guardrails, limits, and verified
+archive pruning.
+
+## Known gaps (explicit non-goals for this slice)
+
+- **No server integration yet.** This branch adds only the crate plus
+  workspace manifests. The server still needs per-delivery send glue
+  around `Dispatcher`, auth-to-`app_id` mapping, and startup recovery
+  wiring before the sync endpoint uses the ledger.
+- **No KMS/vault client.** Callers resolve the 32-byte payload key and
+  the optional fingerprint key themselves; only public labels are stored.
+- **No archive file writer.** `export_archive` returns the verified
+  batch; writing it durably (and restore drills) is host tooling.
+- **SQLite is the only store.** Multi-process use relies on SQLite file
+  locking + busy timeouts; there is no cross-host coordination.
