@@ -8,7 +8,11 @@
 //! `config.example.toml` first.
 //!
 //! Usage:
-//! `cargo run -p vaelsend-server --example send_notification [--base URL] [--destinations a,b] [--title T] [--body B] [--severity S] [--tags a,b]`
+//! `cargo run -p vaelsend-server --example send_notification [--base URL] [--destinations a,b] [--title T] [--body B] [--severity S] [--tags a,b] [--bearer-token TOKEN]`
+//!
+//! `--bearer-token` is only needed when the server was started with
+//! `[auth] mode = "bearer"`; with local trust (the sample config) no
+//! credential is sent.
 
 use std::time::Duration;
 
@@ -20,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut body = "Build 42 is live.".to_owned();
     let mut severity: Option<String> = None;
     let mut tags: Option<String> = None;
+    let mut bearer_token: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -36,9 +41,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--body" => body = take("--body"),
             "--severity" => severity = Some(take("--severity")),
             "--tags" => tags = Some(take("--tags")),
+            "--bearer-token" => bearer_token = Some(take("--bearer-token")),
             "--help" | "-h" => {
                 println!(
-                    "usage: send_notification [--base URL] [--destinations a,b] [--title T] [--body B] [--severity S] [--tags a,b]"
+                    "usage: send_notification [--base URL] [--destinations a,b] [--title T] [--body B] [--severity S] [--tags a,b] [--bearer-token TOKEN]"
                 );
                 return Ok(());
             }
@@ -81,7 +87,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let url = format!("{}/v1/notifications", base.trim_end_matches('/'));
-    let response = client.post(&url).json(&payload).send().await?;
+    let mut request = client.post(&url);
+    if let Some(token) = &bearer_token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = request.json(&payload).send().await?;
     let status = response.status();
     let text = response.text().await?;
     println!("POST {url} -> {status}");

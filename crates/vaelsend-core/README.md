@@ -14,7 +14,10 @@ Key entry points:
   `webhook.payload`), returning `Notification` or a stable-code
   `ValidationIssue`.
 - `DestinationConfig::new` / `DeliveryConfig::new` — operator config
-  validation (loopback-only plain http, header rules, bounds).
+  validation (loopback-only plain http, header rules including
+  case-insensitive header-name uniqueness, bounds). `DestinationConfig`'s
+  `Debug` output redacts the URL and header values, so resolved
+  file-backed secrets can never leak through formatting.
 - `NotificationDriver` — implement `kind`, `supported_formats`
   (preference order, `text` last), `can_represent` (must also enforce
   the provider's limits for every generated payload field — Slack

@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,13 +20,18 @@ use tokio::net::{TcpListener, TcpStream};
 use vaelsend_core::{
     DeliveryConfig, DestinationConfig, Dispatcher, Notification, NotificationFormat, Severity,
 };
-use vaelsend_server::{ServerConfig, build_router};
+use vaelsend_server::{
+    AuditEvent, AuditSink, AuthConfig, AuthenticationFailure, Role, Scope, ServerConfig,
+    TracingAuditSink, build_router_with_audit, load_config,
+};
 
 #[derive(Debug, Clone)]
 struct Captured {
     path: String,
     body: String,
     header_names: Vec<String>,
+    /// Lowercased header names with their values, as received.
+    headers: Vec<(String, String)>,
 }
 
 struct Fixture {
@@ -112,6 +119,7 @@ async fn start_fixture() -> Fixture {
                     path: path.clone(),
                     body,
                     header_names: headers.iter().map(|(n, _)| n.clone()).collect(),
+                    headers: headers.clone(),
                 });
                 let segment = |name: &str| path.split('/').any(|s| s == name);
                 let (status, reason, response_body, delay, location) = if segment("drop") {
@@ -173,16 +181,63 @@ async fn start_fixture() -> Fixture {
     Fixture { base, captured }
 }
 
+/// Audit sink that records events for assertions (events are sanitized
+/// by construction; this also lets tests pin that no token or path is
+/// present in them).
+#[derive(Default)]
+struct CaptureSink {
+    events: Mutex<Vec<AuditEvent>>,
+}
+
+impl AuditSink for CaptureSink {
+    fn emit(&self, event: &AuditEvent) {
+        self.events.lock().unwrap().push(event.clone());
+    }
+}
+
 async fn start_server(destinations: Vec<DestinationConfig>, delivery: DeliveryConfig) -> String {
+    start_server_with_auth(destinations, delivery, AuthConfig::local_trust()).await
+}
+
+async fn start_server_with_auth(
+    destinations: Vec<DestinationConfig>,
+    delivery: DeliveryConfig,
+    auth: AuthConfig,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bind: SocketAddr = listener.local_addr().unwrap();
-    let base = format!("http://{bind}");
     let config = ServerConfig {
         bind,
         delivery,
         destinations,
+        auth,
     };
-    let router = build_router(config).unwrap();
+    start_loaded_server_on(listener, bind, config, Arc::new(TracingAuditSink)).await
+}
+
+/// Serves an already-loaded [`ServerConfig`] on an ephemeral loopback
+/// port (the config's own `bind` is replaced by the listener's address).
+async fn start_loaded_server(config: ServerConfig) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind: SocketAddr = listener.local_addr().unwrap();
+    start_loaded_server_on(listener, bind, config, Arc::new(TracingAuditSink)).await
+}
+
+async fn start_loaded_server_with_audit(config: ServerConfig, sink: Arc<CaptureSink>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind: SocketAddr = listener.local_addr().unwrap();
+    start_loaded_server_on(listener, bind, config, sink).await
+}
+
+async fn start_loaded_server_on(
+    listener: TcpListener,
+    bind: SocketAddr,
+    mut config: ServerConfig,
+    sink: Arc<dyn AuditSink>,
+) -> String {
+    let base = format!("http://{bind}");
+    config.bind = bind;
+    let router = build_router_with_audit(config, sink).unwrap();
     tokio::spawn(async move {
         let _ = laravel::axum::serve(listener, router).await;
     });
@@ -190,6 +245,26 @@ async fn start_server(destinations: Vec<DestinationConfig>, delivery: DeliveryCo
     // kernel queues connections; this only avoids a cold-start race).
     tokio::time::sleep(Duration::from_millis(20)).await;
     base
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "vaelsend-server-test-{label}-{}-{serial}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_file(dir: &Path, relative: &str, contents: &str) -> PathBuf {
+    let path = dir.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&path, contents).unwrap();
+    path
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -231,6 +306,111 @@ async fn post_json(client: &reqwest::Client, base: &str, body: &Value) -> (u16, 
 
 fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().expect("error.code")
+}
+
+/// Synthetic bearer token for the auth integration tests. It is a public
+/// fixture value, not a credential.
+const TEST_TOKEN: &str = "synthetic-bearer-token-for-tests";
+
+fn bearer_auth() -> AuthConfig {
+    AuthConfig::bearer(TEST_TOKEN).unwrap()
+}
+
+async fn post_raw_with_authorization(
+    client: &reqwest::Client,
+    base: &str,
+    body: &str,
+    content_type: &str,
+    authorization: Option<&str>,
+) -> (u16, Value, Option<String>) {
+    let mut request = client
+        .post(format!("{base}/v1/notifications"))
+        .header("content-type", content_type);
+    if let Some(value) = authorization {
+        request = request.header("authorization", value);
+    }
+    let response = request.body(body.to_owned()).send().await.unwrap();
+    let status = response.status().as_u16();
+    let www_authenticate = response
+        .headers()
+        .get("www-authenticate")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let text = response.text().await.unwrap();
+    let value: Value =
+        serde_json::from_str(&text).unwrap_or_else(|_| panic!("response was not JSON: {text}"));
+    (status, value, www_authenticate)
+}
+
+async fn post_json_with_authorization(
+    client: &reqwest::Client,
+    base: &str,
+    body: &Value,
+    authorization: Option<&str>,
+) -> (u16, Value, Option<String>) {
+    post_raw_with_authorization(
+        client,
+        base,
+        &body.to_string(),
+        "application/json",
+        authorization,
+    )
+    .await
+}
+
+/// Sends one raw HTTP POST over TCP, with caller-chosen `Authorization`
+/// header values (possibly several, to exercise duplicate handling that
+/// a normal client API might not reproduce). Returns the status, the
+/// response headers (lowercased names), and the parsed JSON body.
+async fn raw_post_with_authorizations(
+    base: &str,
+    authorization_values: &[&str],
+    body: &str,
+) -> (u16, Vec<(String, String)>, Value) {
+    let port: u16 = base
+        .strip_prefix("http://127.0.0.1:")
+        .expect("test base is a loopback URL")
+        .parse()
+        .unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut request = format!(
+        "POST /v1/notifications HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        body.len()
+    );
+    for value in authorization_values {
+        let _ =
+            std::fmt::Write::write_fmt(&mut request, format_args!("authorization: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    // No write-shutdown: the `connection: close` request header makes the
+    // server close after responding, which ends the read below. (Half-
+    // closing here can make the server drop a request whose body it has
+    // not read yet.)
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+        .await
+        .expect("timed out waiting for the raw response")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_text) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("response has no head: {raw:?}"));
+    let mut lines = head.lines();
+    let status: u16 = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("bad status line in response: {text}"));
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_owned()))
+        .collect();
+    let value: Value = serde_json::from_str(body_text)
+        .unwrap_or_else(|_| panic!("raw response body was not JSON: {text}"));
+    (status, headers, value)
 }
 
 #[tokio::test]
@@ -1058,4 +1238,838 @@ async fn wrong_method_is_not_a_success_and_sends_nothing() {
         response.status()
     );
     assert_eq!(fixture.count(), 0);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one sequential scenario against a shared fixture count
+async fn bearer_auth_gates_every_post_before_the_body_with_a_uniform_401() {
+    let fixture = start_fixture().await;
+    let base = start_server_with_auth(
+        vec![destination(
+            "ok-webhook",
+            "webhook",
+            format!("{}/ok/authgate", fixture.base),
+        )],
+        DeliveryConfig::default(),
+        bearer_auth(),
+    )
+    .await;
+    let client = client();
+    let uniform = json!({"error": {"code": "unauthorized", "message": "unauthorized"}});
+    let valid_body = json!({"title": "t", "body": "b", "destinations": ["ok-webhook"]});
+    let good = format!("Bearer {TEST_TOKEN}");
+
+    // /up stays public with auth enabled, credential or not.
+    let response = client.get(format!("{base}/up")).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let response = client
+        .get(format!("{base}/up"))
+        .header("authorization", "Bearer wrong-synthetic-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+
+    // The right token works.
+    let (status, body, www) =
+        post_json_with_authorization(&client, &base, &valid_body, Some(&good)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted");
+    assert_eq!(www, None);
+    assert_eq!(fixture.count(), 1);
+
+    // Absent, wrong, and malformed credentials are one uniform 401 with a
+    // Bearer challenge and zero sends, whatever the token presented was.
+    let rejected: Vec<Option<String>> = vec![
+        None,
+        Some("Bearer wrong-synthetic-token".to_owned()),
+        Some(format!("Bearer {TEST_TOKEN}x")),
+        Some("Basic synthetic-bearer-token-for-tests".to_owned()),
+        Some("Bearer".to_owned()),
+        Some(format!("Bearer  {TEST_TOKEN}")),
+        Some(format!("Bearer {TEST_TOKEN} extra")),
+        Some(TEST_TOKEN.to_owned()),
+        Some(format!("bearer-scheme-missing {TEST_TOKEN}")),
+    ];
+    for presented in &rejected {
+        let (status, body, www) =
+            post_json_with_authorization(&client, &base, &valid_body, presented.as_deref()).await;
+        assert_eq!(status, 401, "{presented:?} -> {body}");
+        assert_eq!(body, uniform, "{presented:?}");
+        assert_eq!(www.as_deref(), Some("Bearer"), "{presented:?}");
+        let rendered = body.to_string();
+        assert!(!rendered.contains(TEST_TOKEN), "{rendered}");
+        assert!(!rendered.contains("wrong-synthetic-token"), "{rendered}");
+        assert_eq!(fixture.count(), 1, "{presented:?} must send nothing");
+    }
+
+    // Duplicated Authorization headers are rejected even when a presented
+    // token is the right one — over raw TCP, so the duplication is real.
+    for values in [
+        vec![good.as_str(), good.as_str()],
+        vec![good.as_str(), "Bearer wrong-synthetic-token"],
+        vec![""],
+    ] {
+        let (status, headers, body) =
+            raw_post_with_authorizations(&base, &values, &valid_body.to_string()).await;
+        assert_eq!(status, 401, "{values:?} -> {body}");
+        assert_eq!(body, uniform, "{values:?}");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "www-authenticate" && value == "Bearer"),
+            "{headers:?}"
+        );
+        assert_eq!(fixture.count(), 1, "{values:?} must send nothing");
+    }
+
+    // The gate runs before the content-type check ...
+    let raw_valid = valid_body.to_string();
+    let (status, body, _) =
+        post_raw_with_authorization(&client, &base, &raw_valid, "text/plain", None).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body, uniform);
+    let (status, body, _) =
+        post_raw_with_authorization(&client, &base, &raw_valid, "text/plain", Some(&good)).await;
+    assert_eq!(status, 415, "{body}");
+    assert_eq!(error_code(&body), "invalid_content_type");
+
+    // ... before the 16 KiB notification bound ...
+    let oversized_notification = format!(
+        r#"{{"title":"t","body":"{}","destinations":["ok-webhook"]}}"#,
+        "x".repeat(17_000)
+    );
+    for presented in [
+        None,
+        Some("Bearer wrong-synthetic-token"),
+        Some(good.as_str()),
+    ] {
+        let (status, body, _) = post_raw_with_authorization(
+            &client,
+            &base,
+            &oversized_notification,
+            "application/json",
+            presented,
+        )
+        .await;
+        if presented == Some(good.as_str()) {
+            assert_eq!(status, 413, "{body}");
+            assert_eq!(error_code(&body), "payload_too_large");
+        } else {
+            assert_eq!(status, 401, "{presented:?} -> {body}");
+            assert_eq!(body, uniform);
+        }
+        assert_eq!(fixture.count(), 1, "oversized rejections send nothing");
+    }
+
+    // ... and before the 1 MiB transport cap: a body far past both caps is
+    // a 401 without credentials and a structured 413 with them.
+    let huge = format!(
+        r#"{{"title":"t","body":"{}","destinations":["ok-webhook"]}}"#,
+        "x".repeat(1_100_000)
+    );
+    let (status, body, www) =
+        post_raw_with_authorization(&client, &base, &huge, "application/json", None).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body, uniform);
+    assert_eq!(www.as_deref(), Some("Bearer"));
+    let (status, body, _) =
+        post_raw_with_authorization(&client, &base, &huge, "application/json", Some(&good)).await;
+    assert_eq!(status, 413, "{body}");
+    assert_eq!(error_code(&body), "payload_too_large");
+
+    assert_eq!(fixture.count(), 1, "only the authenticated request sent");
+}
+
+#[tokio::test]
+async fn absent_auth_preserves_local_trust() {
+    let fixture = start_fixture().await;
+    let base = start_server(
+        vec![destination(
+            "ok-webhook",
+            "webhook",
+            format!("{}/ok/localtrust", fixture.base),
+        )],
+        DeliveryConfig::default(),
+    )
+    .await;
+    let client = client();
+    let valid_body = json!({"title": "t", "body": "b", "destinations": ["ok-webhook"]});
+
+    // No header at all, a wrong header, and even duplicated headers all
+    // pass when [auth] is absent: the local-trust model is unchanged.
+    let (status, body, _) = post_json_with_authorization(&client, &base, &valid_body, None).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &valid_body,
+        Some("Bearer wrong-synthetic-token"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let good = format!("Bearer {TEST_TOKEN}");
+    let (status, _headers, body) = raw_post_with_authorizations(
+        &base,
+        &[good.as_str(), good.as_str()],
+        &valid_body.to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(fixture.count(), 3);
+}
+
+#[tokio::test]
+async fn bearer_token_rotation_takes_effect_only_after_restart() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("auth-rotation");
+    let config_text = format!(
+        r#"
+[auth]
+mode = "bearer"
+token_file = "auth-token.txt"
+
+[[destinations]]
+name = "ok-webhook"
+kind = "webhook"
+url = "{}/ok/rotation"
+"#,
+        fixture.base
+    );
+    write_file(&dir, "conf/auth-token.txt", "token-a-synthetic\n");
+    let config_path = write_file(&dir, "conf/vaelsend.toml", &config_text);
+    let valid_body = json!({"title": "t", "body": "b", "destinations": ["ok-webhook"]});
+    let client = client();
+
+    // First startup loads token A.
+    let first_base = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &first_base,
+        &valid_body,
+        Some("Bearer token-a-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(fixture.count(), 1);
+
+    // Rotating the file does not affect the running process ...
+    write_file(&dir, "conf/auth-token.txt", "token-b-synthetic\n");
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &first_base,
+        &valid_body,
+        Some("Bearer token-a-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body} (the running server keeps token A)");
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &first_base,
+        &valid_body,
+        Some("Bearer token-b-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(fixture.count(), 2);
+
+    // ... until a restart reloads the config, after which only B works.
+    let second_base = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    assert_ne!(first_base, second_base);
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &second_base,
+        &valid_body,
+        Some("Bearer token-b-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &second_base,
+        &valid_body,
+        Some("Bearer token-a-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(fixture.count(), 3);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one sequential load -> use -> rotate -> reload scenario
+async fn file_backed_destination_url_and_headers_are_used_and_redacted() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("destination-files");
+    write_file(
+        &dir,
+        "conf/hook-url.txt",
+        &format!("{}/ok/filedest\n", fixture.base),
+    );
+    write_file(
+        &dir,
+        "conf/auth-header.txt",
+        "Bearer synthetic-file-header-secret\n",
+    );
+    write_file(&dir, "conf/key-header.txt", "synthetic-key-secret\r\n");
+    let config_text = r#"
+[[destinations]]
+name = "filedest"
+kind = "webhook"
+url_file = "hook-url.txt"
+[destinations.headers]
+X-Inline = "inline-value"
+
+[destinations.header_files]
+Authorization = "auth-header.txt"
+X-File-Key = "key-header.txt"
+"#;
+    let config_path = write_file(&dir, "conf/vaelsend.toml", config_text);
+    let base = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    let client = client();
+    let valid_body = json!({"title": "t", "body": "b", "destinations": ["filedest"]});
+
+    let (status, body, _) = post_json_with_authorization(&client, &base, &valid_body, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+    let captured = fixture
+        .find("/ok/filedest")
+        .expect("fixture received the delivery");
+    for (name, expected) in [
+        ("authorization", "Bearer synthetic-file-header-secret"),
+        ("x-file-key", "synthetic-key-secret"),
+        ("x-inline", "inline-value"),
+    ] {
+        assert!(
+            captured
+                .headers
+                .iter()
+                .any(|(n, v)| n == name && v == expected),
+            "missing {name}: {captured:?}"
+        );
+    }
+    // Nothing secret — values, the destination URL, or the temp paths —
+    // appears in the HTTP response.
+    let rendered = body.to_string();
+    for secret in [
+        "synthetic-file-header-secret",
+        "synthetic-key-secret",
+        "hook-url.txt",
+        "auth-header.txt",
+        &fixture.base,
+        &dir.display().to_string(),
+    ] {
+        assert!(
+            !rendered.contains(secret),
+            "response leaked {secret:?}: {rendered}"
+        );
+    }
+
+    // Startup-only resolution: rotating the destination files leaves the
+    // running server delivering to the old URL with the old header.
+    write_file(
+        &dir,
+        "conf/hook-url.txt",
+        &format!("{}/ok/rotated\n", fixture.base),
+    );
+    write_file(
+        &dir,
+        "conf/auth-header.txt",
+        "Bearer rotated-header-secret\n",
+    );
+    let (status, body, _) = post_json_with_authorization(&client, &base, &valid_body, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        fixture.find("/ok/rotated").is_none(),
+        "running server must not rotate"
+    );
+    let filedest_sends: Vec<Captured> = {
+        let captured_all = fixture.captured.lock().unwrap();
+        captured_all
+            .iter()
+            .filter(|c| c.path.ends_with("/ok/filedest"))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(filedest_sends.len(), 2);
+    assert!(
+        filedest_sends[1]
+            .headers
+            .iter()
+            .any(|(n, v)| n == "authorization" && v == "Bearer synthetic-file-header-secret"),
+        "running server keeps the startup header: {:?}",
+        filedest_sends[1].headers
+    );
+
+    // A restart (fresh load) picks up the rotated files.
+    let restarted = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    let (status, body, _) =
+        post_json_with_authorization(&client, &restarted, &valid_body, None).await;
+    assert_eq!(status, 200, "{body}");
+    let rotated = fixture
+        .find("/ok/rotated")
+        .expect("rotated delivery received");
+    assert!(
+        rotated
+            .headers
+            .iter()
+            .any(|(n, v)| n == "authorization" && v == "Bearer rotated-header-secret"),
+        "{rotated:?}"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one sequential multi-app scenario with a shared fixture
+async fn applications_mode_enforces_scopes_allowlists_expiry_revocation_and_audits() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("applications-integration");
+    let tokens: [(&str, &str, &str); 8] = [
+        ("ci-current.txt", "token-ci-current-synthetic", ""),
+        (
+            "ci-next.txt",
+            "token-ci-next-synthetic",
+            "expires_at = \"2030-01-01T00:00:00Z\"\n",
+        ),
+        ("viewer.txt", "token-viewer-synthetic", ""),
+        ("operator.txt", "token-operator-synthetic", ""),
+        ("admin.txt", "token-admin-synthetic", ""),
+        ("restricted.txt", "token-restricted-synthetic", ""),
+        (
+            "expired.txt",
+            "token-expired-synthetic",
+            "expires_at = \"2000-01-01T00:00:00Z\"\n",
+        ),
+        ("revoked.txt", "token-revoked-synthetic", "revoked = true\n"),
+    ];
+    for (file, value, _) in &tokens {
+        write_file(&dir, &format!("conf/{file}"), &format!("{value}\n"));
+    }
+    let credential = |index: usize| {
+        let (file, _, extra) = &tokens[index];
+        format!("token_file = \"{file}\"\n{extra}")
+    };
+    let config_text = format!(
+        r#"
+[auth]
+mode = "applications"
+
+[[auth.applications]]
+id = "ci"
+role = "sender"
+destinations = ["hook-a"]
+
+[[auth.applications.credentials]]
+{}
+
+[[auth.applications.credentials]]
+{}
+
+[[auth.applications]]
+id = "dashboard"
+role = "viewer"
+destinations = []
+
+[[auth.applications.credentials]]
+{}
+
+[[auth.applications]]
+id = "ops"
+role = "operator"
+destinations = ["hook-a"]
+
+[[auth.applications.credentials]]
+{}
+
+[[auth.applications]]
+id = "boss"
+role = "admin"
+destinations = ["hook-b"]
+
+[[auth.applications.credentials]]
+{}
+
+[[auth.applications]]
+id = "restricted-boss"
+role = "admin"
+scopes = ["history"]
+destinations = []
+
+[[auth.applications.credentials]]
+{}
+
+[[auth.applications]]
+id = "old"
+role = "sender"
+destinations = ["hook-a"]
+
+[[auth.applications.credentials]]
+{}
+
+[[auth.applications]]
+id = "dead"
+role = "sender"
+destinations = ["hook-a"]
+
+[[auth.applications.credentials]]
+{}
+
+[[destinations]]
+name = "hook-a"
+kind = "webhook"
+url = "{}/ok/app-a"
+
+[[destinations]]
+name = "hook-b"
+kind = "webhook"
+url = "{}/ok/app-b"
+"#,
+        credential(0),
+        credential(1),
+        credential(2),
+        credential(3),
+        credential(4),
+        credential(5),
+        credential(6),
+        credential(7),
+        fixture.base,
+        fixture.base,
+    );
+    let config_path = write_file(&dir, "conf/vaelsend.toml", &config_text);
+    let config = load_config(&config_path, None).unwrap();
+    let sink = Arc::new(CaptureSink::default());
+    let base = start_loaded_server_with_audit(config, sink.clone()).await;
+    let client = client();
+    let uniform_401 = json!({"error": {"code": "unauthorized", "message": "unauthorized"}});
+    let uniform_403 = json!({"error": {"code": "forbidden", "message": "forbidden"}});
+    let body_for =
+        |destination: &str| json!({"title": "t", "body": "b", "destinations": [destination]});
+    let bearer = |token: &str| format!("Bearer {token}");
+    let mut sends = 0_usize;
+
+    // Overlapping ci credentials both work, only inside ci's allowlist.
+    for token in [tokens[0].1, tokens[1].1] {
+        let (status, body, www) =
+            post_json_with_authorization(&client, &base, &body_for("hook-a"), Some(&bearer(token)))
+                .await;
+        assert_eq!(status, 200, "{token} -> {body}");
+        assert_eq!(www, None);
+        sends += 1;
+    }
+    let (status, body, www) = post_json_with_authorization(
+        &client,
+        &base,
+        &body_for("hook-b"),
+        Some(&bearer(tokens[0].1)),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body, uniform_403);
+    assert_eq!(www, None, "403 carries no Bearer challenge");
+    assert_eq!(fixture.count(), sends);
+
+    // The viewer cannot send — 403 before the body is even read (the
+    // oversized body would otherwise be a 413).
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &body_for("hook-a"),
+        Some(&bearer(tokens[2].1)),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body, uniform_403);
+    let huge = format!(
+        r#"{{"title":"t","body":"{}","destinations":["hook-a"]}}"#,
+        "x".repeat(17_000)
+    );
+    let (status, body, _) = post_raw_with_authorization(
+        &client,
+        &base,
+        &huge,
+        "application/json",
+        Some(&bearer(tokens[2].1)),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(fixture.count(), sends);
+
+    // Operator (send+history by role) sends inside its allowlist only.
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &body_for("hook-a"),
+        Some(&bearer(tokens[3].1)),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    sends += 1;
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &body_for("hook-b"),
+        Some(&bearer(tokens[3].1)),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(fixture.count(), sends);
+
+    // A full admin sends to its own allowlisted destination, but the
+    // admin role does not bypass the allowlist; a scope-restricted
+    // admin-role identity cannot send at all.
+    let (status, body, _) = post_json_with_authorization(
+        &client,
+        &base,
+        &body_for("hook-b"),
+        Some(&bearer(tokens[4].1)),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    sends += 1;
+    for token in [tokens[4].1, tokens[5].1] {
+        let (status, body, _) =
+            post_json_with_authorization(&client, &base, &body_for("hook-a"), Some(&bearer(token)))
+                .await;
+        assert_eq!(status, 403, "{token} -> {body}");
+        assert_eq!(body, uniform_403);
+        assert_eq!(fixture.count(), sends);
+    }
+
+    // Expired, revoked, unknown, and absent credentials are the one
+    // uniform 401 with a Bearer challenge.
+    for presented in [
+        Some(bearer(tokens[6].1)),
+        Some(bearer(tokens[7].1)),
+        Some("Bearer token-wrong-synthetic".to_owned()),
+        None,
+    ] {
+        let (status, body, www) =
+            post_json_with_authorization(&client, &base, &body_for("hook-a"), presented.as_deref())
+                .await;
+        assert_eq!(status, 401, "{presented:?} -> {body}");
+        assert_eq!(body, uniform_401);
+        assert_eq!(www.as_deref(), Some("Bearer"));
+        assert_eq!(fixture.count(), sends);
+    }
+    assert_eq!(sends, 4);
+
+    // Audit: lifecycle, authentication, and authorization events are
+    // recorded with safe fields only.
+    let events = sink.events.lock().unwrap().clone();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AuditEvent::CredentialLoaded { application_id, credential_index: 1, expires_at_unix: Some(_) }
+        if application_id == "ci"
+    )));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AuditEvent::CredentialExpired { application_id, .. } if application_id == "old")));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AuditEvent::CredentialRevoked { application_id, .. } if application_id == "dead")));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AuditEvent::AuthenticationSucceeded { application_id, role: Role::Sender, scopes }
+        if application_id == "ci" && scopes == &[Scope::Send]
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AuditEvent::AuthorizationDenied { application_id, required_scope: Scope::Send, .. }
+        if application_id == "dashboard"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AuditEvent::DestinationNotAllowed { application_id, destination }
+        if application_id == "ci" && destination == "hook-b"
+    )));
+    for reason in [
+        AuthenticationFailure::ExpiredCredential,
+        AuthenticationFailure::RevokedCredential,
+        AuthenticationFailure::UnknownCredential,
+        AuthenticationFailure::Missing,
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AuditEvent::AuthenticationFailed { reason: r } if *r == reason)),
+            "missing audit failure {reason:?}"
+        );
+    }
+    let rendered = format!("{events:?}");
+    for (_, token, _) in &tokens {
+        assert!(
+            !rendered.contains(token),
+            "audit leaked a token: {rendered}"
+        );
+    }
+    assert!(!rendered.contains("token-wrong-synthetic"), "{rendered}");
+    assert!(
+        !rendered.contains(&dir.display().to_string()),
+        "audit leaked a path: {rendered}"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // sequential rotate/revoke/restart scenario
+async fn applications_rotation_and_revocation_take_effect_on_restart() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("applications-rotation");
+    write_file(&dir, "conf/ci-token.txt", "token-ci-v1-synthetic\n");
+    write_file(&dir, "conf/other-token.txt", "token-other-synthetic\n");
+    let config_for = |revoked: bool| {
+        format!(
+            r#"
+[auth]
+mode = "applications"
+
+[[auth.applications]]
+id = "ci"
+role = "sender"
+destinations = ["hook"]
+
+[[auth.applications.credentials]]
+token_file = "ci-token.txt"
+{}
+
+[[auth.applications]]
+id = "other"
+role = "sender"
+destinations = ["hook"]
+
+[[auth.applications.credentials]]
+token_file = "other-token.txt"
+
+[[destinations]]
+name = "hook"
+kind = "webhook"
+url = "{}/ok/rotation2"
+"#,
+            if revoked { "revoked = true" } else { "" },
+            fixture.base
+        )
+    };
+    let config_path = write_file(&dir, "conf/vaelsend.toml", &config_for(false));
+    let client = client();
+    let body = json!({"title": "t", "body": "b", "destinations": ["hook"]});
+    let post = |base: &str, token: &str| {
+        let client = &client;
+        let body = &body;
+        let base = base.to_owned();
+        let authorization = format!("Bearer {token}");
+        async move { post_json_with_authorization(client, &base, body, Some(&authorization)).await }
+    };
+
+    // Startup 1: ci-v1 and other work.
+    let first = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    assert_eq!(post(&first, "token-ci-v1-synthetic").await.0, 200);
+    assert_eq!(post(&first, "token-other-synthetic").await.0, 200);
+
+    // Rotating the file alone changes nothing for the running server.
+    write_file(&dir, "conf/ci-token.txt", "token-ci-v2-synthetic\n");
+    assert_eq!(post(&first, "token-ci-v1-synthetic").await.0, 200);
+    assert_eq!(post(&first, "token-ci-v2-synthetic").await.0, 401);
+
+    // Restart 2 (reload): only ci-v2 works; the other app is unaffected.
+    let second = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    assert_eq!(post(&second, "token-ci-v2-synthetic").await.0, 200);
+    assert_eq!(post(&second, "token-ci-v1-synthetic").await.0, 401);
+    assert_eq!(post(&second, "token-other-synthetic").await.0, 200);
+
+    // Revoking ci's credential (restart 3) disables ci only.
+    write_file(&dir, "conf/vaelsend.toml", &config_for(true));
+    let third = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    assert_eq!(post(&third, "token-ci-v2-synthetic").await.0, 401);
+    assert_eq!(post(&third, "token-other-synthetic").await.0, 200);
+
+    assert_eq!(fixture.count(), 6, "only the six 200 responses sent");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn vaelkeep_mounted_credential_authenticates_an_application() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("vaelkeep-integration");
+    write_file(
+        &dir,
+        "conf/vaelkeep/ci-token",
+        "token-mounted-one-synthetic\n",
+    );
+    let config_text = format!(
+        r#"
+[auth]
+mode = "applications"
+
+[[auth.applications]]
+id = "ci"
+role = "sender"
+destinations = ["hook"]
+
+[[auth.applications.credentials]]
+token_file = "vaelkeep:ci-token"
+
+[[destinations]]
+name = "hook"
+kind = "webhook"
+url = "{}/ok/mounted"
+"#,
+        fixture.base
+    );
+    let config_path = write_file(&dir, "conf/vaelsend.toml", &config_text);
+    let client = client();
+    let body = json!({"title": "t", "body": "b", "destinations": ["hook"]});
+
+    let first = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    let (status, body_value, _) = post_json_with_authorization(
+        &client,
+        &first,
+        &body,
+        Some("Bearer token-mounted-one-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body_value}");
+    let (status, _, _) =
+        post_json_with_authorization(&client, &first, &body, Some("Bearer token-wrong-synthetic"))
+            .await;
+    assert_eq!(status, 401);
+
+    // The mounted file is a startup snapshot like any other reference:
+    // rotation applies only after a restart reloads it.
+    write_file(
+        &dir,
+        "conf/vaelkeep/ci-token",
+        "token-mounted-two-synthetic\n",
+    );
+    let (status, _, _) = post_json_with_authorization(
+        &client,
+        &first,
+        &body,
+        Some("Bearer token-mounted-one-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let second = start_loaded_server(load_config(&config_path, None).unwrap()).await;
+    let (status, _, _) = post_json_with_authorization(
+        &client,
+        &second,
+        &body,
+        Some("Bearer token-mounted-two-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _, _) = post_json_with_authorization(
+        &client,
+        &second,
+        &body,
+        Some("Bearer token-mounted-one-synthetic"),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    assert_eq!(fixture.count(), 3);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

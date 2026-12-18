@@ -3,7 +3,8 @@
 //! Destinations are preconfigured by the operator (never by the caller):
 //! a name, a driver kind, a URL, and optional static headers. Validation
 //! errors here are startup errors for the operator; their messages never
-//! contain URLs or header values.
+//! contain URLs or header values, and [`DestinationConfig`]'s `Debug`
+//! output redacts both for the same reason.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -60,12 +61,30 @@ impl std::fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// One preconfigured destination.
-#[derive(Debug, Clone)]
+///
+/// The derived `Debug` output would print the URL and every header value,
+/// both of which commonly carry webhook tokens, so `Debug` is implemented
+/// manually to redact them (only the name, kind, and header count show).
+#[derive(Clone)]
 pub struct DestinationConfig {
     name: String,
     kind: DriverKind,
     url: Url,
     headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for DestinationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DestinationConfig")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &"<redacted>")
+            .field(
+                "headers",
+                &format_args!("<{} header(s) redacted>", self.headers.len()),
+            )
+            .finish()
+    }
 }
 
 const RESERVED_HEADERS: [&str; 3] = ["host", "content-length", "content-type"];
@@ -97,6 +116,19 @@ fn validate_headers(name: &str, headers: &BTreeMap<String, String>) -> Result<()
             name,
             "too many static headers",
         ));
+    }
+    // HTTP header names are case-insensitive: `X-Key` and `x-key` are the
+    // same header, so a destination may not carry both spellings. This
+    // check runs on the fully resolved header set (inline and file-backed
+    // alike), so a collision between the two sources is rejected here too.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for header_name in headers.keys() {
+        if !seen.insert(header_name.to_ascii_lowercase()) {
+            return Err(ConfigError::for_destination(
+                name,
+                "duplicate static header name (case-insensitive)",
+            ));
+        }
     }
     for (header_name, value) in headers {
         if header_name.is_empty()
@@ -208,6 +240,7 @@ impl DestinationConfig {
 
     /// Returns the configured target URL. Never log this value alongside
     /// [`Self::headers`]: URLs and headers commonly carry webhook tokens.
+    /// (`Debug` output redacts both.)
     #[must_use]
     pub fn url(&self) -> &Url {
         &self.url
@@ -368,6 +401,44 @@ mod tests {
                 DestinationConfig::new("x", "webhook", "https://hooks.example.com/h", bad).is_err()
             );
         }
+    }
+
+    #[test]
+    fn header_names_colliding_case_insensitively_are_rejected() {
+        let colliding = headers(&[("X-Key", "one-value"), ("x-key", "two-value")]);
+        let e = DestinationConfig::new("x", "webhook", "https://hooks.example.com/h", colliding)
+            .unwrap_err();
+        assert!(!e.to_string().contains("one-value"), "{e}");
+        assert!(!e.to_string().contains("two-value"), "{e}");
+
+        // Same spelling differing only in case is the same HTTP header even
+        // when it arrives through one source; distinct names still pass.
+        assert!(
+            DestinationConfig::new(
+                "x",
+                "webhook",
+                "https://hooks.example.com/h",
+                headers(&[("X-Key", "v"), ("X-Other", "v")]),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_url_and_header_values() {
+        let dest = DestinationConfig::new(
+            "x",
+            "webhook",
+            "https://hooks.example.com/synthetic-url-secret",
+            headers(&[("Authorization", "Bearer synthetic-header-secret")]),
+        )
+        .unwrap();
+        let rendered = format!("{dest:?}");
+        assert!(rendered.contains("\"x\""), "{rendered}");
+        assert!(!rendered.contains("synthetic-url-secret"), "{rendered}");
+        assert!(!rendered.contains("hooks.example.com"), "{rendered}");
+        assert!(!rendered.contains("synthetic-header-secret"), "{rendered}");
+        assert!(!rendered.contains("Bearer"), "{rendered}");
     }
 
     #[test]

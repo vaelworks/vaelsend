@@ -6,8 +6,20 @@
 //! would mutate JSON input (`TrimStrings`,
 //! `ConvertEmptyStringsToNull`), spoof form methods, or answer CORS
 //! preflights are removed so request bodies reach the
-//! handler byte-for-byte and strict validation decides validity. A 1 MiB
-//! transport cap bounds memory before the handler's own 16 KiB limit.
+//! handler byte-for-byte and strict validation decides validity.
+//!
+//! The framework body limit is explicitly disabled (`LimitBody::none()`):
+//! Laravel checks a declared `Content-Length` against that limit at
+//! routing time, before middleware or the handler run, which would
+//! answer oversized unauthenticated requests with a framework `413`
+//! instead of the handler's uniform `401`. With it disabled, the
+//! handler gates authentication first and only then reads the body
+//! under its own 1 MiB transport cap (before the 16 KiB notification
+//! limit). The `/up` health route stays public either way: only the
+//! `POST /v1/notifications` handler checks credentials.
+
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use laravel::Application;
 use laravel::axum::Router as AxumRouter;
@@ -17,16 +29,14 @@ use laravel::http::middleware::{
 };
 use vaelsend_core::Dispatcher;
 
+use crate::audit::{AuditSink, AuditSinkHandle, TracingAuditSink};
 use crate::config_file::ServerConfig;
 use crate::handler;
 
-/// Hard transport cap on request bodies read into memory (1 MiB). The
-/// notification-level bound is stricter (16 KiB, `payload_too_large`);
-/// this cap only bounds memory for bodies far beyond any valid request.
-const MAX_TRANSPORT_BODY_BYTES: usize = 1024 * 1024;
-
-/// Builds the Laravel application for `config`, registering the
-/// [`Dispatcher`] service the notification handler injects.
+/// Builds the Laravel application for `config` with the default
+/// tracing audit sink, registering the [`Dispatcher`],
+/// [`AuthConfig`](crate::auth::AuthConfig), and audit-sink services
+/// the notification handler injects.
 ///
 /// # Errors
 /// Returns an error when the configured destinations cannot build a
@@ -34,12 +44,27 @@ const MAX_TRANSPORT_BODY_BYTES: usize = 1024 * 1024;
 pub fn build_application(
     config: ServerConfig,
 ) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
+    build_application_with_audit(config, Arc::new(TracingAuditSink))
+}
+
+/// Builds the Laravel application for `config`, emitting audit events
+/// to `audit_sink` (the ledger integration point; see
+/// [`crate::audit`]). Credential-lifecycle events for the loaded
+/// credentials are emitted once the application has been created.
+pub fn build_application_with_audit(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
     let bind = config.bind;
     let app_url = format!("http://{bind}");
+    let lifecycle_events = config.auth.lifecycle_events_at(SystemTime::now());
+    let auth = config.auth;
+    let audit_handle = AuditSinkHandle::from_arc(audit_sink);
+    let audit_for_services = audit_handle.clone();
     let dispatcher = Dispatcher::new(config.destinations, &config.delivery)
         .map_err(|_| std::io::Error::other("invalid destination configuration"))?;
 
-    Ok(Application::configure()
+    let app = Application::configure()
         .replace_env(Env::default())
         .with_envs([
             ("APP_ENV", "local"),
@@ -52,10 +77,14 @@ pub fn build_application(
             middleware.remove::<SpoofMethods>();
             middleware.remove::<TrimStrings>();
             middleware.remove::<ConvertEmptyStringsToNull>();
-            middleware.append(LimitBody::bytes(MAX_TRANSPORT_BODY_BYTES));
+            // No framework body limit (see the module docs): the handler
+            // authenticates first, then reads under its own 1 MiB cap.
+            middleware.append(LimitBody::none());
         })
         .with_services(move |services| {
             services.instance(dispatcher);
+            services.instance(auth);
+            services.instance(audit_for_services);
         })
         .with_routing(|routing, _config| {
             routing.health("/up");
@@ -63,7 +92,11 @@ pub fn build_application(
                 route.post("/v1/notifications", handler::create);
             });
         })
-        .create())
+        .create();
+    for event in &lifecycle_events {
+        audit_handle.emit(event);
+    }
+    Ok(app)
 }
 
 /// Builds the full HTTP router for `config` (Laravel application router,
@@ -76,4 +109,18 @@ pub fn build_router(
     config: ServerConfig,
 ) -> Result<AxumRouter, Box<dyn std::error::Error + Send + Sync>> {
     Ok(build_application(config)?.into_router())
+}
+
+/// Builds the full HTTP router for `config`, emitting audit events to
+/// `audit_sink` instead of the default tracing sink. See
+/// [`build_application_with_audit`].
+///
+/// # Errors
+/// Returns an error when the application cannot be built; see
+/// [`build_application_with_audit`].
+pub fn build_router_with_audit(
+    config: ServerConfig,
+    audit_sink: Arc<dyn AuditSink>,
+) -> Result<AxumRouter, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(build_application_with_audit(config, audit_sink)?.into_router())
 }

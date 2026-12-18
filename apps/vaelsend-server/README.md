@@ -14,10 +14,36 @@ vaelsend-server [--config PATH] [--bind 127.0.0.1:8080]
 Config resolution: `--config`, else `$VAELSEND_CONFIG`, else
 `./vaelsend.toml` if present, else `./config.example.toml`. `--bind` /
 `$VAELSEND_BIND` override the file bind; non-loopback binds are refused
-at startup. See the repository root README for the full API contract
-(request/variant schemas, error-code table, format-selection rules) and
+at startup, with or without auth. See the repository root README for the
+full API contract (request/variant schemas, error-code table,
+format-selection rules) and
 [`../../config.example.toml`](../../config.example.toml) for an annotated
 sample using fake local endpoints.
+
+Optional auth gates `POST /v1/notifications` before its body is read
+(uniform `401` + `WWW-Authenticate: Bearer`, zero sends; `/up` stays
+public): `mode = "bearer"` is the legacy single sender-only token, and
+`mode = "applications"` names identities with roles, scopes,
+per-application destination allowlists, and overlapping credentials
+(expiry/revocation included) — authenticated actors lacking `send` or
+naming a non-allowlisted destination get `403`. Absent `[auth]`
+preserves local trust (also sender-only as an actor). Reusable
+authorization lives in `auth` (`AuthConfig::authenticate_at` /
+`authorize_token` return an `Actor`; `Actor::require_scope` /
+`require_admin` guard future endpoints). Secret references resolve once
+at startup through a `SecretReferenceResolver` (`secrets` module):
+plain paths relative to the config directory, `vaelkeep:<name>` under
+the operator-projected `<config-dir>/vaelkeep/` mount (projected files
+only — no remote API is called or assumed), or a caller-supplied
+resolver via `load_config_with_resolver` /
+`parse_config_str_with_resolver`; all file-backed values are bounded
+and revalidated after resolution, and rotation/revocation is by
+restart. `parse_config_str` rejects file references. Sanitized audit
+events (credential lifecycle, auth outcomes, denials — never secrets or
+paths) go through an `AuditSink` (default: tracing); embedders pass a
+ledger sink via `build_application_with_audit` /
+`build_router_with_audit`. See the root README's Configuration section
+for the full rules.
 
 Examples (all loopback, all safe to run):
 
@@ -31,4 +57,8 @@ cargo run -p vaelsend-server --example send_notification
 The notification handler takes the raw request body (via Laravel's
 re-exported Axum types) so malformed JSON always yields VaelSend's stable
 error envelope instead of framework error pages; validation, preflight,
-and dispatch live in `vaelsend-core`.
+and dispatch live in `vaelsend-core`. The framework body limit is
+disabled (`LimitBody::none()`) so Laravel's routing-time length check
+cannot answer oversized unauthenticated requests with a framework `413`
+ahead of the handler's auth gate; the handler enforces the 1 MiB
+transport cap itself, after authentication.
