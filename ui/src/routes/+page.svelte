@@ -45,6 +45,7 @@
     outcomeTotals,
     sumVolume,
   } from "$lib/analytics";
+  import { templateVariablesOf } from "$lib/templateVars";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import * as Button from "$lib/components/ui/button/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
@@ -216,7 +217,8 @@
 
   async function signIn(): Promise<void> {
     signInError = null;
-    const token = tokenInput.trim();
+    // Simulation never uses a token: there is no token field in that mode.
+    const token = mode === "live" ? tokenInput.trim() : "";
     if (mode === "live" && !token) {
       signInError =
         "Enter the bearer token for this session. It is kept in memory only and never stored.";
@@ -376,7 +378,9 @@
         format: templateDraft.format,
         ...(templateDraft.subject ? { subject: templateDraft.subject } : {}),
         body: templateDraft.body,
-        variables: [...templateDraft.variables],
+        // Recompute from the current subject/body so the declared list
+        // always matches what the server validates.
+        variables: templateVariablesOf(templateDraft),
       };
       templateDraft = await client.updateTemplate(templateDraft.id, body);
       notice = `Template ${templateDraft.id} saved.`;
@@ -428,6 +432,9 @@
   const templatePreview = $derived(
     templateDraft ? renderPreview(templateDraft.body) : "",
   );
+  const draftVariables = $derived(
+    templateDraft ? templateVariablesOf(templateDraft) : [],
+  );
   const templatePreviewSubject = $derived(
     templateDraft?.subject ? renderPreview(templateDraft.subject) : null,
   );
@@ -469,21 +476,30 @@
         <div>
           <h1 class="text-xl font-semibold tracking-tight">VaelSend Admin</h1>
           <p class="text-muted-foreground text-sm">
-            Loopback notification relay — operator console
+            Notification relay — operator console
           </p>
         </div>
       </div>
 
       <Card.Root>
         <Card.Header>
-          <Card.Title>Sign in</Card.Title>
+          <Card.Title>{isSimulation ? "Simulation" : "Sign in"}</Card.Title>
           <Card.Description>
-            The bearer token is held in memory for this page session only. It is
-            never written to cookies or browser storage.
+            {#if isSimulation}
+              Sample data for exploring the console. Nothing is sent to a
+              provider.
+            {:else}
+              The bearer token is held in memory for this page session only. It
+              is never written to cookies or browser storage.
+            {/if}
           </Card.Description>
         </Card.Header>
         <Card.Content class="flex flex-col gap-4">
-          <Tabs.Root bind:value={mode} aria-label="Data source">
+          <Tabs.Root
+            bind:value={mode}
+            onValueChange={() => (tokenInput = "")}
+            aria-label="Data source"
+          >
             <Tabs.List class="w-full">
               <Tabs.Trigger value="simulation" class="flex-1">
                 Simulation
@@ -500,8 +516,7 @@
               role="note"
             >
               <strong class="font-semibold">Simulation:</strong> sample data only.
-              Any token signs you in; the role is chosen here. Nothing is sent to
-              a provider.
+              Choose a role, then open the simulation. Nothing is sent to a provider.
             </p>
             <div class="flex flex-col gap-1.5">
               <Label for="sim-role">Simulation role</Label>
@@ -526,12 +541,7 @@
               </Select.Root>
               <p class="text-muted-foreground text-xs">
                 Viewer reads · operator can replay queue items · admin edits
-                providers, destinations, templates and retention. In live mode
-                the server derives the role from the token (<code
-                  class="font-mono"
-                >
-                  GET /v1/admin/session
-                </code>).
+                providers, destinations, templates and retention.
               </p>
             </div>
           {:else}
@@ -554,29 +564,29 @@
               void signIn();
             }}
           >
-            <div class="flex flex-col gap-1.5">
-              <Label for="bearer-token">Bearer token</Label>
-              <div class="relative">
-                <KeyRoundIcon
-                  aria-hidden="true"
-                  class="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2"
-                />
-                <Input
-                  id="bearer-token"
-                  type="password"
-                  bind:value={tokenInput}
-                  autocomplete="off"
-                  spellcheck={false}
-                  placeholder={isSimulation
-                    ? "Any value works in simulation"
-                    : "Bearer token"}
-                  class="pl-9"
-                />
+            {#if !isSimulation}
+              <div class="flex flex-col gap-1.5">
+                <Label for="bearer-token">Bearer token</Label>
+                <div class="relative">
+                  <KeyRoundIcon
+                    aria-hidden="true"
+                    class="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2"
+                  />
+                  <Input
+                    id="bearer-token"
+                    type="password"
+                    bind:value={tokenInput}
+                    autocomplete="off"
+                    spellcheck={false}
+                    placeholder="Bearer token"
+                    class="pl-9"
+                  />
+                </div>
+                <p class="text-muted-foreground text-xs">
+                  Memory only — cleared when you sign out or close the page.
+                </p>
               </div>
-              <p class="text-muted-foreground text-xs">
-                Memory only — cleared when you sign out or close the page.
-              </p>
-            </div>
+            {/if}
 
             {#if signInError}
               <p
@@ -588,7 +598,13 @@
             {/if}
 
             <Button.Root type="submit" disabled={signingIn} class="w-full">
-              {signingIn ? "Signing in…" : "Sign in"}
+              {signingIn
+                ? isSimulation
+                  ? "Opening…"
+                  : "Signing in…"
+                : isSimulation
+                  ? "Open simulation"
+                  : "Sign in"}
             </Button.Root>
           </form>
         </Card.Content>
@@ -1736,7 +1752,7 @@
                           class="font-mono text-sm"
                         />
                         <p class="text-muted-foreground text-xs">
-                          Variables: {templateDraft.variables
+                          Variables: {draftVariables
                             .map((v) => `{{${v}}}`)
                             .join(" ") || "none declared"}
                         </p>
