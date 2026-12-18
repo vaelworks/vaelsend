@@ -121,8 +121,8 @@ enum PresentedCredential {
     Token(String),
 }
 
-fn presented_credential(request: &AxumRequest) -> PresentedCredential {
-    let mut values = request.headers().get_all("authorization").iter();
+fn presented_credential(headers: &laravel::axum::http::HeaderMap) -> PresentedCredential {
+    let mut values = headers.get_all("authorization").iter();
     let Some(first) = values.next() else {
         return PresentedCredential::Absent;
     };
@@ -151,10 +151,10 @@ fn is_json_content_type(value: Option<&str>) -> bool {
 /// headers and yields the send-only local-trust actor.
 pub(crate) fn authenticate_actor_from_request(
     auth: &AuthConfig,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
 ) -> Result<Actor, AuthenticationFailure> {
     if auth.is_enabled() {
-        match presented_credential(request) {
+        match presented_credential(headers) {
             PresentedCredential::Absent => Err(AuthenticationFailure::Missing),
             PresentedCredential::Malformed => Err(AuthenticationFailure::Malformed),
             PresentedCredential::Duplicate => Err(AuthenticationFailure::Duplicate),
@@ -179,7 +179,7 @@ fn authenticate_request(
     audit: &AuditSinkHandle,
     request: &AxumRequest,
 ) -> Result<Actor, Response> {
-    let authentication = authenticate_actor_from_request(auth, request);
+    let authentication = authenticate_actor_from_request(auth, request.headers());
     let actor = match authentication {
         Ok(actor) => actor,
         Err(reason) => {
@@ -390,19 +390,19 @@ mod tests {
             builder.body(laravel::axum::body::Body::empty()).unwrap()
         };
         assert!(matches!(
-            presented_credential(&build(&[])),
+            presented_credential(build(&[]).headers()),
             PresentedCredential::Absent
         ));
         assert!(matches!(
-            presented_credential(&build(&["Bearer synthetic-token"])),
+            presented_credential(build(&["Bearer synthetic-token"]).headers()),
             PresentedCredential::Token(_)
         ));
         assert!(matches!(
-            presented_credential(&build(&["Bearer a", "Bearer a"])),
+            presented_credential(build(&["Bearer a", "Bearer a"]).headers()),
             PresentedCredential::Duplicate
         ));
         assert!(matches!(
-            presented_credential(&build(&["Basic synthetic-token"])),
+            presented_credential(build(&["Basic synthetic-token"]).headers()),
             PresentedCredential::Malformed
         ));
     }

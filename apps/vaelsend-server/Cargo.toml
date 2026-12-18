@@ -21,6 +21,10 @@ workspace = true
 
 [dependencies]
 laravel-rust.workspace = true
+neotales-dbapi.workspace = true
+neotales-migration.workspace = true
+neotales-migration-sqlite.workspace = true
+vaelsend-ledger.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

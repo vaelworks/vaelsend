@@ -44,6 +44,7 @@
 #![warn(missing_docs)]
 
 pub mod admin;
+pub mod admin_queries;
 pub mod config;
 pub mod crypto;
 pub mod error;
@@ -51,6 +52,7 @@ pub mod ledger;
 pub mod migration;
 pub mod model;
 
+pub use admin_queries::{AdminAuditInsert, AdminAuditListQuery, AdminDeliveryListQuery};
 pub use config::{
     CircuitPolicy, LedgerConfig, MAX_ATTEMPTS, MAX_CIRCUIT_OPEN_MS, MAX_LEASE_TTL_MS,
     MAX_RATE_LIMIT, MAX_RATE_WINDOW_MS, MAX_RETENTION_MS, MAX_RETRY_DELAY_MS, MIN_LEASE_TTL_MS,

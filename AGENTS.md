@@ -140,13 +140,21 @@ No test may contact a live provider or use a real credential.
    (`AuditEvent` via `AuditSink`, default tracing sink) are sanitized
    by construction — ids, roles, scopes, failure categories, destination
    names, expiries; never secrets, paths, URLs, or bodies; the ledger
-   integration point is `build_*_with_audit`, and no ledger is shipped.
+   integration point is `build_*_with_audit` (default sink: tracing).
    Admin data lives behind the typed `AdminStore` interface (named
    references only, never URLs/secrets; mutations carry their audit
-   record into the same store call); production ships **no** store
-   implementation (synthetic memory stores exist only in tests) and
-   admin endpoints fail closed `503` until the durable ledger adapter
-   is wired via `build_*_with_admin_store`. Admin responses are
+   record into the same store call), implemented durably by
+   `LedgerAdminStore` over a shared `vaelsend-ledger` SQLite pool
+   (history/queue/timeline/replay via ledger APIs — replay is audited
+   dead-letter replay only, `unknown` is reconciled never replayed —
+   settings in migrated `vs_admin_*` tables seeded from operator
+   destination names/kinds, protected references tied to preconfigured
+   destination/provider names); synthetic memory stores exist only in
+   tests, the shipped binary wires no store yet (runtime branch owns
+   that wiring; no separate storage path or competing runtime), and
+   admin endpoints fail closed `503` until wired. Session reports the
+   *effective* role (restricted admin → `operator`), never privileges
+   from the configured role label alone. Admin responses are
    `no-store`, cookieless, and CORS-free (same-origin only); the example
    client reads bearer tokens from a file only, never argv.
 7. **Public repo hygiene.** Zero real hostnames, IPs (beyond loopback

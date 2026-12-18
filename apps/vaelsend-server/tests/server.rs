@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,13 +21,17 @@ use vaelsend_core::{
     DeliveryConfig, DestinationConfig, Dispatcher, DriverKind, Notification, NotificationFormat,
     Severity,
 };
+use vaelsend_ledger::{
+    AdmissionRequest, AsyncAdmission, AttemptOutcome, Ledger, LedgerConfig, PayloadKey,
+    PlannedDelivery, RateBudget, RateBudgets, RetryPolicy, UnknownErrorCode,
+};
 use vaelsend_server::{
     AdminAuditQuery, AdminDestinationQuery, AdminProviderQuery, AdminRole, AdminStore,
     AdminStoreError, AdminStoreHandle, AdminWindow, AuditEvent, AuditRecord, AuditSink, AuthConfig,
     AuthenticationFailure, DestinationRecord, DestinationUpdate, HistoryRecord, HistoryStatus,
-    ProviderRecord, ProviderUpdate, QueueRecord, QueueStatus, RetentionRecord, RetentionUpdate,
-    Role, Scope, ServerConfig, TemplateFormat, TemplateRecord, TemplateUpdate, TimelineRecord,
-    TracingAuditSink, build_router_with_audit_and_admin_store, load_config,
+    LedgerAdminStore, ProviderRecord, ProviderUpdate, QueueRecord, QueueStatus, RetentionRecord,
+    RetentionUpdate, Role, Scope, ServerConfig, TemplateFormat, TemplateRecord, TemplateUpdate,
+    TimelineRecord, TracingAuditSink, build_router_with_audit_and_admin_store, load_config,
 };
 
 #[derive(Debug, Clone)]
@@ -198,6 +202,131 @@ impl AuditSink for CaptureSink {
     fn emit(&self, event: &AuditEvent) {
         self.events.lock().unwrap().push(event.clone());
     }
+}
+
+/// Deterministic ledger clock for durable-adapter tests.
+#[derive(Clone)]
+struct LedgerTestClock {
+    now: Arc<AtomicI64>,
+    random: Arc<AtomicU64>,
+}
+
+impl LedgerTestClock {
+    fn new(start_ms: i64) -> Self {
+        Self {
+            now: Arc::new(AtomicI64::new(start_ms)),
+            random: Arc::new(AtomicU64::new(0x1234_5678_9abc_def0)),
+        }
+    }
+
+    fn set(&self, ms: i64) {
+        self.now.store(ms, Ordering::SeqCst);
+    }
+
+    fn config(&self) -> LedgerConfig {
+        let now = Arc::clone(&self.now);
+        let random = Arc::clone(&self.random);
+        LedgerConfig {
+            budgets: RateBudgets {
+                global: RateBudget::disabled(),
+                per_app: RateBudget::disabled(),
+                per_destination: RateBudget::disabled(),
+            },
+            circuit_policy: vaelsend_ledger::CircuitPolicy::new(0, 30_000),
+            now_fn: Arc::new(move || now.load(Ordering::SeqCst)),
+            random_fn: Arc::new(move || {
+                random
+                    .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::SeqCst)
+                    .wrapping_mul(0xa076_1d64_78bd_642f)
+            }),
+            ..LedgerConfig::default()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_sync_delivery(
+    ledger: &Ledger,
+    clock: &LedgerTestClock,
+    at_ms: i64,
+    key: &str,
+    canonical: &[u8],
+    destination: &str,
+    kind: &str,
+    format: &str,
+    outcome: AttemptOutcome,
+) -> (String, String) {
+    clock.set(at_ms);
+    let request = AdmissionRequest::new(
+        "fixture-app",
+        Some(key.to_owned()),
+        canonical,
+        None,
+        vec![PlannedDelivery::new(destination, kind, format).unwrap()],
+    )
+    .unwrap();
+    let admission = ledger.admit_sync(request).await.unwrap();
+    let delivery_id = admission.deliveries[0].id.clone();
+    let lease = ledger
+        .begin_attempt(&delivery_id, "worker-1", None)
+        .await
+        .unwrap();
+    ledger
+        .record_attempt_result(&lease.attempt_id, &lease.lease_id, outcome)
+        .await
+        .unwrap();
+    (admission.notification_id, delivery_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_async_dead_letter(
+    ledger: &Ledger,
+    clock: &LedgerTestClock,
+    at_ms: i64,
+    key: &str,
+    canonical: &[u8],
+    destination: &str,
+    kind: &str,
+    format: &str,
+) -> (String, String) {
+    clock.set(at_ms);
+    let mut request = AdmissionRequest::new(
+        "fixture-app",
+        Some(key.to_owned()),
+        canonical,
+        None,
+        vec![PlannedDelivery::new(destination, kind, format).unwrap()],
+    )
+    .unwrap();
+    request.retry_policy = Some(RetryPolicy::new(1, 1_000, 8_000));
+    let admission = ledger
+        .admit_async(
+            AsyncAdmission::new(request, b"async-body".to_vec(), "k1").unwrap(),
+            &PayloadKey::from_bytes([4u8; 32]),
+        )
+        .await
+        .unwrap();
+    let delivery_id = admission.deliveries[0].id.clone();
+    let lease = ledger
+        .begin_attempt(&delivery_id, "worker-1", None)
+        .await
+        .unwrap();
+    let recorded = ledger
+        .record_attempt_result(
+            &lease.attempt_id,
+            &lease.lease_id,
+            AttemptOutcome::Rejected {
+                http_status: 503,
+                retry_after_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recorded.delivery.status,
+        vaelsend_ledger::DeliveryStatus::DeadLetter
+    );
+    (admission.notification_id, delivery_id)
 }
 
 fn at_secs(secs: u64) -> SystemTime {
@@ -470,8 +599,11 @@ impl SyntheticAdminStore {
     }
 }
 
-impl AdminStore for SyntheticAdminStore {
-    fn list_history(
+// The sync helpers mirror the trait's `Result`, which the async
+// delegating wrappers below forward unchanged.
+#[allow(clippy::unnecessary_wraps)]
+impl SyntheticAdminStore {
+    fn list_history_sync(
         &self,
         query: &AdminDestinationQuery,
     ) -> Result<Vec<HistoryRecord>, AdminStoreError> {
@@ -492,7 +624,7 @@ impl AdminStore for SyntheticAdminStore {
         Ok(windowed(records, &query.window))
     }
 
-    fn list_queue(
+    fn list_queue_sync(
         &self,
         query: &AdminDestinationQuery,
     ) -> Result<Vec<QueueRecord>, AdminStoreError> {
@@ -507,7 +639,7 @@ impl AdminStore for SyntheticAdminStore {
         Ok(windowed(records, &query.window))
     }
 
-    fn queue_item(&self, id: &str) -> Result<Option<QueueRecord>, AdminStoreError> {
+    fn queue_item_sync(&self, id: &str) -> Result<Option<QueueRecord>, AdminStoreError> {
         Ok(self
             .queue
             .lock()
@@ -517,7 +649,7 @@ impl AdminStore for SyntheticAdminStore {
             .cloned())
     }
 
-    fn replay_queue_item(
+    fn replay_queue_item_sync(
         &self,
         id: &str,
         at: SystemTime,
@@ -538,7 +670,7 @@ impl AdminStore for SyntheticAdminStore {
         Ok(snapshot)
     }
 
-    fn list_providers(
+    fn list_providers_sync(
         &self,
         query: &AdminProviderQuery,
     ) -> Result<Vec<ProviderRecord>, AdminStoreError> {
@@ -562,7 +694,7 @@ impl AdminStore for SyntheticAdminStore {
         Ok(windowed(records, &query.window))
     }
 
-    fn provider_item(&self, id: &str) -> Result<Option<ProviderRecord>, AdminStoreError> {
+    fn provider_item_sync(&self, id: &str) -> Result<Option<ProviderRecord>, AdminStoreError> {
         Ok(self
             .providers
             .lock()
@@ -572,7 +704,7 @@ impl AdminStore for SyntheticAdminStore {
             .cloned())
     }
 
-    fn update_provider(
+    fn update_provider_sync(
         &self,
         id: &str,
         update: &ProviderUpdate,
@@ -594,7 +726,7 @@ impl AdminStore for SyntheticAdminStore {
         Ok(snapshot)
     }
 
-    fn list_destinations(
+    fn list_destinations_sync(
         &self,
         query: &AdminDestinationQuery,
     ) -> Result<Vec<DestinationRecord>, AdminStoreError> {
@@ -609,14 +741,14 @@ impl AdminStore for SyntheticAdminStore {
         Ok(windowed(records, &query.window))
     }
 
-    fn update_destination(
+    fn update_destination_sync(
         &self,
         id: &str,
         update: &DestinationUpdate,
         at: SystemTime,
         audit: &AuditRecord,
     ) -> Result<DestinationRecord, AdminStoreError> {
-        if self.provider_item(&update.provider_id)?.is_none() {
+        if self.provider_item_sync(&update.provider_id)?.is_none() {
             return Err(AdminStoreError::invalid("provider_id"));
         }
         let mut destinations = self.destinations.lock().unwrap();
@@ -641,11 +773,14 @@ impl AdminStore for SyntheticAdminStore {
         Ok(snapshot)
     }
 
-    fn list_templates(&self, window: &AdminWindow) -> Result<Vec<TemplateRecord>, AdminStoreError> {
+    fn list_templates_sync(
+        &self,
+        window: &AdminWindow,
+    ) -> Result<Vec<TemplateRecord>, AdminStoreError> {
         Ok(windowed(self.templates.lock().unwrap().clone(), window))
     }
 
-    fn update_template(
+    fn update_template_sync(
         &self,
         id: &str,
         update: &TemplateUpdate,
@@ -668,11 +803,11 @@ impl AdminStore for SyntheticAdminStore {
         Ok(snapshot)
     }
 
-    fn retention(&self) -> Result<RetentionRecord, AdminStoreError> {
+    fn retention_sync(&self) -> Result<RetentionRecord, AdminStoreError> {
         Ok(self.retention.lock().unwrap().clone())
     }
 
-    fn update_retention(
+    fn update_retention_sync(
         &self,
         update: &RetentionUpdate,
         at: SystemTime,
@@ -690,7 +825,10 @@ impl AdminStore for SyntheticAdminStore {
         Ok(snapshot)
     }
 
-    fn list_audit(&self, query: &AdminAuditQuery) -> Result<Vec<AuditRecord>, AdminStoreError> {
+    fn list_audit_sync(
+        &self,
+        query: &AdminAuditQuery,
+    ) -> Result<Vec<AuditRecord>, AdminStoreError> {
         let mut records: Vec<AuditRecord> = self
             .audit
             .lock()
@@ -708,6 +846,178 @@ impl AdminStore for SyntheticAdminStore {
             .collect();
         records.sort_by(|left, right| right.at.cmp(&left.at).then_with(|| right.id.cmp(&left.id)));
         Ok(windowed(records, &query.window))
+    }
+}
+
+impl AdminStore for SyntheticAdminStore {
+    fn list_history<'a>(
+        &'a self,
+        query: &'a AdminDestinationQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<HistoryRecord>, AdminStoreError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.list_history_sync(query) })
+    }
+
+    fn list_queue<'a>(
+        &'a self,
+        query: &'a AdminDestinationQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<QueueRecord>, AdminStoreError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move { self.list_queue_sync(query) })
+    }
+
+    fn queue_item<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<QueueRecord>, AdminStoreError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.queue_item_sync(id) })
+    }
+
+    fn replay_queue_item<'a>(
+        &'a self,
+        id: &'a str,
+        at: SystemTime,
+        audit: &'a AuditRecord,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<QueueRecord, AdminStoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.replay_queue_item_sync(id, at, audit) })
+    }
+
+    fn list_providers<'a>(
+        &'a self,
+        query: &'a AdminProviderQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<ProviderRecord>, AdminStoreError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.list_providers_sync(query) })
+    }
+
+    fn provider_item<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<ProviderRecord>, AdminStoreError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.provider_item_sync(id) })
+    }
+
+    fn update_provider<'a>(
+        &'a self,
+        id: &'a str,
+        update: &'a ProviderUpdate,
+        at: SystemTime,
+        audit: &'a AuditRecord,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ProviderRecord, AdminStoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.update_provider_sync(id, update, at, audit) })
+    }
+
+    fn list_destinations<'a>(
+        &'a self,
+        query: &'a AdminDestinationQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<DestinationRecord>, AdminStoreError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.list_destinations_sync(query) })
+    }
+
+    fn update_destination<'a>(
+        &'a self,
+        id: &'a str,
+        update: &'a DestinationUpdate,
+        at: SystemTime,
+        audit: &'a AuditRecord,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<DestinationRecord, AdminStoreError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.update_destination_sync(id, update, at, audit) })
+    }
+
+    fn list_templates<'a>(
+        &'a self,
+        window: &'a AdminWindow,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<TemplateRecord>, AdminStoreError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.list_templates_sync(window) })
+    }
+
+    fn update_template<'a>(
+        &'a self,
+        id: &'a str,
+        update: &'a TemplateUpdate,
+        at: SystemTime,
+        audit: &'a AuditRecord,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<TemplateRecord, AdminStoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.update_template_sync(id, update, at, audit) })
+    }
+
+    fn retention<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RetentionRecord, AdminStoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.retention_sync() })
+    }
+
+    fn update_retention<'a>(
+        &'a self,
+        update: &'a RetentionUpdate,
+        at: SystemTime,
+        audit: &'a AuditRecord,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RetentionRecord, AdminStoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.update_retention_sync(update, at, audit) })
+    }
+
+    fn list_audit<'a>(
+        &'a self,
+        query: &'a AdminAuditQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<AuditRecord>, AdminStoreError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move { self.list_audit_sync(query) })
     }
 }
 
@@ -773,6 +1083,15 @@ async fn start_loaded_server_with_admin_store(
         AdminStoreHandle::from_shared(store),
     )
     .await
+}
+
+async fn start_loaded_server_with_store_handle(
+    config: ServerConfig,
+    store: AdminStoreHandle,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind: SocketAddr = listener.local_addr().unwrap();
+    start_loaded_server_on(listener, bind, config, Arc::new(TracingAuditSink), store).await
 }
 
 async fn start_loaded_server_on(
@@ -3548,5 +3867,386 @@ url = "{}/ok/admin-local"
     .await;
     assert_eq!(status, 200, "{body}");
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // seed -> HTTP -> restart persistence scenario
+async fn durable_ledger_admin_store_http_persistence_and_restart() {
+    let fixture = start_fixture().await;
+    let dir = temp_dir("durable-ledger-admin");
+    let db_path = dir.join("ledger.sqlite");
+    let t0: i64 = 1_700_000_000_000;
+    let clock = LedgerTestClock::new(t0);
+    let ledger = Arc::new(Ledger::open_sqlite(&db_path, clock.config()).await.unwrap());
+
+    // Seed history/queue state through the ledger APIs themselves.
+    let (_accepted_notif, accepted_delivery) = seed_sync_delivery(
+        &ledger,
+        &clock,
+        t0,
+        "hist-a",
+        b"hist-a-canonical",
+        "hook-a",
+        "webhook",
+        "webhook",
+        AttemptOutcome::Accepted {
+            http_status: 200,
+            provider_id: None,
+        },
+    )
+    .await;
+    let (_rejected_notif, rejected_delivery) = seed_sync_delivery(
+        &ledger,
+        &clock,
+        t0 + 1_000,
+        "hist-b",
+        b"hist-b-canonical",
+        "hook-b",
+        "slack",
+        "card",
+        AttemptOutcome::Rejected {
+            http_status: 500,
+            retry_after_ms: None,
+        },
+    )
+    .await;
+    let (queue_notif, queue_delivery) = seed_async_dead_letter(
+        &ledger,
+        &clock,
+        t0 + 2_000,
+        "queue-a",
+        b"queue-a-canonical",
+        "hook-a",
+        "webhook",
+        "webhook",
+    )
+    .await;
+    let (_unknown_notif, unknown_delivery) = seed_sync_delivery(
+        &ledger,
+        &clock,
+        t0 + 3_000,
+        "unknown-b",
+        b"unknown-b-canonical",
+        "hook-b",
+        "slack",
+        "message",
+        AttemptOutcome::Unknown {
+            error_code: UnknownErrorCode::Timeout,
+        },
+    )
+    .await;
+    clock.set(t0 + 4_000);
+
+    let config_path = write_admin_applications_config(&dir, &fixture.base);
+    let config = load_config(&config_path, None).unwrap();
+    let adapter =
+        LedgerAdminStore::from_ledger_and_destinations(Arc::clone(&ledger), &config.destinations)
+            .await
+            .unwrap();
+    let base = start_loaded_server_with_store_handle(
+        config,
+        AdminStoreHandle::from_shared(adapter.clone()),
+    )
+    .await;
+    let client = client();
+    let viewer = bearer("token-viewer-synthetic");
+    let operator = bearer("token-operator-synthetic");
+    let admin = bearer("token-admin-synthetic");
+    let restricted = bearer("token-restricted-synthetic");
+    let sender = bearer("token-sender-synthetic");
+
+    // Effective session roles: restricted admin (history scope only)
+    // reports as operator — replay-capable, but no edit controls;
+    // a full admin reports as admin.
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/session", Some(&restricted)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"actor": "restricted-app", "role": "operator"}));
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/session", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["role"], "admin");
+
+    // History is ledger-backed and actor-scoped.
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/history", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{body}");
+    assert!(items.iter().all(|item| item["destination"] == "hook-a"));
+    let accepted = items
+        .iter()
+        .find(|item| item["id"] == accepted_delivery)
+        .expect("accepted history row");
+    assert_eq!(accepted["status"], "accepted");
+    assert_eq!(accepted["http_status"], 200);
+    assert_eq!(accepted["created_at"], "2023-11-14T22:13:20Z");
+    assert!(
+        accepted["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event"] == "attempt_started"),
+        "{accepted}"
+    );
+
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/history", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 4, "{body}");
+    let hist_b = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == rejected_delivery)
+        .expect("rejected history row");
+    assert_eq!(hist_b["status"], "rejected");
+    assert_eq!(hist_b["error_code"], "http_5xx");
+    let unknown = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == unknown_delivery)
+        .expect("unknown history row");
+    assert_eq!(unknown["status"], "unknown");
+    assert_eq!(unknown["error_code"], "timeout");
+
+    // Queue contains the dead-letter delivery as held; replay is
+    // operator-only, destination-scoped, and ledger-transitioned.
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/queue", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["items"][0]["id"], queue_delivery);
+    assert_eq!(body["items"][0]["status"], "held");
+    assert_eq!(body["items"][0]["attempts"], 1);
+
+    let (status, body, _) = admin_replay(&client, &base, &queue_delivery, Some(&viewer)).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body, _) = admin_replay(&client, &base, &queue_delivery, Some(&operator)).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["queue_id"], queue_delivery);
+    assert_eq!(body["status"], "queued");
+
+    let delivery_after = ledger.get_delivery(&queue_delivery).await.unwrap();
+    assert_eq!(
+        delivery_after.status,
+        vaelsend_ledger::DeliveryStatus::Pending
+    );
+    assert_eq!(delivery_after.manual_replays, 1);
+    let timeline = ledger.timeline(&queue_notif, 100).await.unwrap();
+    let kinds: Vec<&str> = timeline
+        .iter()
+        .map(|entry| entry.event_type.as_str())
+        .collect();
+    assert!(kinds.contains(&"manual_replay"), "{kinds:?}");
+    assert!(kinds.contains(&"queue_replay"), "{kinds:?}");
+
+    // A second replay of the now-pending delivery conflicts, and an
+    // unknown (ambiguous) delivery can never be replayed.
+    let (status, body, _) = admin_replay(&client, &base, &queue_delivery, Some(&operator)).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(error_code(&body), "conflict");
+    let (status, body, _) = admin_replay(&client, &base, &unknown_delivery, Some(&admin)).await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body, _) = admin_replay(&client, &base, "queue-x", Some(&admin)).await;
+    assert_eq!(status, 404, "{body}");
+
+    // Seeded settings + admin edits persist and audit atomically.
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/providers", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "prov-webhook" && p["credential_ref"] == "vault:providers/webhook"),
+        "{body}"
+    );
+    let (status, body, _) = admin_get(&client, &base, "/v1/admin/templates", Some(&viewer)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "tpl-deploy"),
+        "{body}"
+    );
+
+    let provider_body = json!({
+        "name": "Webhook provider renamed",
+        "kind": "webhook",
+        "credential_ref": "vault:providers/webhook",
+        "enabled": false
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-webhook",
+        Some(&admin),
+        &provider_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // A credential_ref that does not map to the preconfigured provider
+    // name for its kind is refused and changes nothing.
+    let bad_ref = json!({
+        "name": "Webhook provider renamed",
+        "kind": "webhook",
+        "credential_ref": "vault:providers/other",
+        "enabled": false
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/providers/prov-webhook",
+        Some(&admin),
+        &bad_ref,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "credential_ref");
+
+    let dest_body = json!({
+        "name": "hook-a",
+        "kind": "webhook",
+        "provider_id": "prov-slack",
+        "routing_ref": "vault:destinations/hook-a",
+        "enabled": false
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-a",
+        Some(&admin),
+        &dest_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enabled"], false);
+
+    // Inventing a non-preconfigured destination name is refused.
+    let invented = json!({
+        "name": "hook-z",
+        "kind": "webhook",
+        "provider_id": "prov-webhook",
+        "routing_ref": "vault:destinations/hook-z",
+        "enabled": true
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/destinations/dest-hook-a",
+        Some(&admin),
+        &invented,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "name");
+
+    let retention_body = json!({
+        "history_retention_days": 45,
+        "audit_retention_days": 365,
+        "archive_enabled": true,
+        "archive_ref": "vault:archives/vaelsend-history"
+    })
+    .to_string();
+    let (status, body, _) = admin_put(
+        &client,
+        &base,
+        "/v1/admin/retention",
+        Some(&admin),
+        &retention_body,
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["history_retention_days"], 45);
+
+    assert_eq!(
+        adapter.destination_enabled("hook-a").await.unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        adapter.provider_enabled("prov-webhook").await.unwrap(),
+        Some(false)
+    );
+    assert_eq!(adapter.destination_enabled("hook-zzz").await.unwrap(), None);
+
+    // Sender still cannot administer against the durable store.
+    let (status, _, _) = admin_get(&client, &base, "/v1/admin/history", Some(&sender)).await;
+    assert_eq!(status, 403);
+
+    // --- Restart: reopen the same SQLite file, rebuild the adapter,
+    // and verify settings, history, queue state, and audit persist.
+    let ledger2 = Arc::new(Ledger::open_sqlite(&db_path, clock.config()).await.unwrap());
+    let config2 = load_config(&config_path, None).unwrap();
+    let adapter2 =
+        LedgerAdminStore::from_ledger_and_destinations(Arc::clone(&ledger2), &config2.destinations)
+            .await
+            .unwrap();
+    let base2 = start_loaded_server_with_store_handle(
+        config2,
+        AdminStoreHandle::from_shared(adapter2.clone()),
+    )
+    .await;
+
+    let (status, body, _) = admin_get(&client, &base2, "/v1/admin/providers", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    let renamed = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "prov-webhook")
+        .expect("renamed provider persists");
+    assert_eq!(renamed["name"], "Webhook provider renamed");
+    assert_eq!(renamed["enabled"], false);
+
+    let (status, body, _) = admin_get(&client, &base2, "/v1/admin/retention", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["history_retention_days"], 45);
+    assert_eq!(body["archive_ref"], "vault:archives/vaelsend-history");
+
+    assert_eq!(
+        adapter2.destination_enabled("hook-a").await.unwrap(),
+        Some(false)
+    );
+
+    let (status, body, _) = admin_get(&client, &base2, "/v1/admin/history", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 4, "{body}");
+
+    let (status, body, _) = admin_get(&client, &base2, "/v1/admin/audit", Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    let actions: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["action"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "queue.replay",
+        "provider.update",
+        "destination.update",
+        "retention.update",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "{actions:?} missing {expected}"
+        );
+    }
+    let rendered = body.to_string();
+    for secret in ["token-admin-synthetic", "vault:providers/other"] {
+        assert!(!rendered.contains(secret), "{rendered}");
+    }
+
+    ledger.close();
+    ledger2.close();
     std::fs::remove_dir_all(&dir).unwrap();
 }

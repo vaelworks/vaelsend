@@ -52,11 +52,17 @@ admin PUT edits by named reference only. Reads require a
 viewer/operator/admin role plus the `history` scope and are
 actor-scoped (explicit admins read wide) and bounded; replay requires
 operator+ and an allowlisted destination; edits require the `admin`
-role and scope. Sender/legacy/local actors are refused. Responses are
-`no-store`, cookieless, and CORS-free. No store implementation ships in
-production code: the binary fails admin endpoints closed with `503`
-until the durable ledger adapter is wired via
-`build_*_with_admin_store`; tests use a synthetic in-memory store.
+role and scope. Sender/legacy/local actors are refused, and `session`
+reports the *effective* role (a restricted admin reports as `operator`).
+Responses are `no-store`, cookieless, and CORS-free. The durable adapter
+is `ledger_admin::LedgerAdminStore` (shared `Ledger` + operator
+destinations; ledger-backed history/queue/timeline/replay, migrated
+SQLite settings seeded from TOML destination names/kinds, atomic
+mutation+audit, `destination_enabled`/`provider_enabled`/retention
+available for runtime wiring), wired via `build_*_with_admin_store`;
+the shipped binary wires no store yet and fails admin endpoints closed
+with `503` (runtime-branch wiring). Tests use both a synthetic
+in-memory store and the real SQLite adapter with restart persistence.
 Secret files open non-blockingly on Unix (FIFO-safe) and VaelKeep
 mounted targets are containment-checked on the opened file (internal
 projected symlinks pass, escapes fail closed).

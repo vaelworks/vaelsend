@@ -3697,6 +3697,9 @@ name = "vaelsend-server"
 version = "0.1.0"
 dependencies = [
  "laravel-rust",
+ "neotales-dbapi",
+ "neotales-migration",
+ "neotales-migration-sqlite",
  "reqwest",
  "serde",
  "serde_json",
@@ -3705,6 +3708,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vaelsend-core",
+ "vaelsend-ledger",
 ]
 
 [[package]]

@@ -178,7 +178,10 @@ Same-origin JSON endpoints for the admin console, all snake_case with
 `"Invalid or missing bearer token."`):
 
 - `GET /v1/admin/session` → `{actor, role}` (`role` ∈
-  `viewer|operator|admin`); `GET .../history`, `.../queue`,
+  `viewer|operator|admin`) reporting the actor's **effective** role:
+  a restricted admin (no `admin` scope) reports as `operator`, so the
+  console never shows edit controls the server would refuse, and an
+  actor with no read capability has no session (`403`); `GET .../history`, `.../queue`,
   `.../providers`, `.../destinations`, `.../templates`, `.../retention`,
   `.../audit`; `POST .../queue/{id}/replay` → `202 {queue_id, status,
   enqueued_at}`; `PUT .../providers/{id}`, `.../destinations/{id}`,
@@ -445,20 +448,32 @@ categories, configured destination names, and expiry instants only —
 never tokens, header values, paths, URLs, or bodies. The default sink
 logs them as structured `tracing` events; a ledger integration
 implements `AuditSink` and passes it to `build_application_with_audit`
-/ `build_router_with_audit`. VaelSend ships no ledger and writes no
-audit store itself.
+/ `build_router_with_audit`.
 
 **Admin store.** `/v1/admin` data (history/queue projections,
 provider/destination/template/retention records, operational audit
 trail) lives behind the typed `AdminStore` interface
-(`vaelsend_server::AdminStore`, records in `admin_store`). The shipped
-binary wires **no** store yet, so admin endpoints fail closed with
-`503 admin_store_unavailable`; the durable ledger adapter is the
-handoff that implements `AdminStore` (applying actor-derived
-destination scopes and windows, and recording each mutation's audit
-record atomically with the mutation) and is wired via
-`build_*_with_admin_store`. Tests exercise the HTTP contract against a
-synthetic in-memory implementation that ships nowhere in production.
+(`vaelsend_server::AdminStore`, records in `admin_store`), implemented
+durably by `LedgerAdminStore` (`vaelsend_server::ledger_admin`): history,
+queue, timelines, and replay come from `vaelsend-ledger` APIs (replay is
+the ledger's audited dead-letter replay — `unknown` deliveries must be
+reconciled first, never replayed, and sync rows have no payload to
+replay); settings persist in SQLite `vs_admin_*` tables on the shared
+ledger pool (own migration), seeded from the operator's TOML
+destinations (names/kinds only) plus a sample template and
+disabled-by-default retention, with each mutation and its audit record
+committed atomically. Protected references map to preconfigured names
+(destination names are operator-configured only; credential/routing
+refs are tied to the seeded provider/destination names). Construct it
+from a shared `Ledger` via `LedgerAdminStore::new` /
+`from_ledger_and_destinations` and wire it with
+`build_*_with_admin_store`; the shipped binary does not wire a store
+yet (that lands with the delivery-runtime branch), so its admin
+endpoints fail closed with `503 admin_store_unavailable`. Enabled-state
+(`destination_enabled`/`provider_enabled`) and retention reads are
+exposed on the adapter for that runtime wiring. Tests exercise the
+contract against both a synthetic in-memory store and the real
+SQLite-backed adapter (including restart persistence).
 
 Sends are bounded-concurrency but results always follow request order.
 
@@ -467,7 +482,8 @@ Sends are bounded-concurrency but results always follow request order.
 | Path | What it is |
 |---|---|
 | `crates/vaelsend-core` | Transport-independent domain logic: strict parsing/validation, destination/delivery config validation, per-kind drivers with preference lists, preflight + bounded dispatch. No HTTP server code. |
-| `apps/vaelsend-server` | The `laravel-rust` application: routing, middleware, container-registered dispatcher, auth config, audit sink, and admin store handle; the `POST /v1/notifications` handler (authentication to an actor and the `send`-scope check before the raw body is read, destination allowlist after strict parsing, before dispatch) and the `/v1/admin` handlers (role+scope authorization, actor-scoped bounded reads, audited replay/edits by named reference, backed by the typed `AdminStore` interface — absent store fails closed); TOML config loading with startup-only secret resolution behind a replaceable resolver (local files and `VaelKeep` mounted references); loopback binary, loopback integration tests, and runnable examples. The workspace takes **no direct `axum` dependency** — handlers are Laravel handlers; `laravel::axum` is only the framework's re-export used for serving and the raw request type. |
+| `crates/vaelsend-ledger` | Durable delivery ledger over SQLite (via `neotales-dbapi` + migrations): transactional admission/idempotency/rate budgets, leased attempts, bounded retry/circuits/failover/dead letters, audited manual replay and reconciliation, retention/archives, plus admin read/replay helpers (`admin_queries`). No HTTP or network I/O. |
+| `apps/vaelsend-server` | The `laravel-rust` application: routing, middleware, container-registered dispatcher, auth config, audit sink, and admin store handle; the `POST /v1/notifications` handler (authentication to an actor and the `send`-scope check before the raw body is read, destination allowlist after strict parsing, before dispatch) and the `/v1/admin` handlers (role+scope authorization, actor-scoped bounded reads, audited replay/edits by named reference, backed by the typed `AdminStore` interface implemented durably by `ledger_admin::LedgerAdminStore` over the shared ledger — absent store fails closed); TOML config loading with startup-only secret resolution behind a replaceable resolver (local files and `VaelKeep` mounted references); loopback binary, loopback integration tests, and runnable examples. The workspace takes **no direct `axum` dependency** — handlers are Laravel handlers; `laravel::axum` is only the framework's re-export used for serving and the raw request type. |
 | `config.example.toml` | Sample operator config with fake local fixture endpoints. |
 | `eng/` | Repository gates (see `eng/README.md`). |
 

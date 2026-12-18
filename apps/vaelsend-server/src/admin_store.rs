@@ -1,12 +1,13 @@
 //! Typed storage interface behind the `/v1/admin` endpoints.
 //!
-//! [`AdminStore`] is the boundary a later durable ledger adapter will
-//! implement: history/queue projections, provider/destination/template/
-//! retention configuration records, and the operational audit trail.
-//! This crate ships **no** implementation — in particular no in-memory
-//! store: application assembly registers an *absent* store by default
-//! and every admin endpoint fails closed (`503`) until an embedder
-//! wires a real adapter via `build_*_with_admin_store`. Tests provide
+//! [`AdminStore`] is the boundary the durable ledger adapter
+//! (`crate::ledger_admin::LedgerAdminStore`) implements over
+//! `vaelsend-ledger` + SQLite settings tables: history/queue
+//! projections, provider/destination/template/retention configuration
+//! records, and the operational audit trail. Application assembly
+//! registers an *absent* store by default (the shipped binary today),
+//! so every admin endpoint fails closed (`503`) until an embedder
+//! wires the adapter via `build_*_with_admin_store`. Tests may provide
 //! their own synthetic in-memory implementations.
 //!
 //! Records deliberately mirror the wire contract's *names only*:
@@ -16,7 +17,7 @@
 //! secret value; the actual delivery configuration stays in the TOML /
 //! secret resolvers and is never exposed through this interface.
 //!
-//! Contract notes for future adapter implementations:
+//! Contract notes for adapter implementations:
 //! - List methods receive the actor-derived destination scope and the
 //!   requested window ([`AdminWindow`]) and must return only records
 //!   inside that scope and window, ordered as documented per method
@@ -29,6 +30,8 @@
 //!   paths, references, or record contents into an error.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -508,147 +511,107 @@ impl fmt::Display for AdminStoreError {
 impl std::error::Error for AdminStoreError {}
 
 /// The storage boundary behind `/v1/admin`. See the module docs for the
-/// adapter contract. All methods are synchronous: the shipped
-/// resolvers/stores are local, and a future durable adapter performs
-/// its I/O inside these calls at startup/request time as its backend
-/// requires.
+/// adapter contract. Methods return boxed futures (dyn-compatible
+/// async trait shape) so durable adapters can await their backend
+/// (SQLite pools, ledger calls) directly.
 pub trait AdminStore: Send + Sync {
     /// Lists history records in `query`'s scope/window, newest first.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn list_history(
-        &self,
-        query: &AdminDestinationQuery,
-    ) -> Result<Vec<HistoryRecord>, AdminStoreError>;
+    fn list_history<'a>(
+        &'a self,
+        query: &'a AdminDestinationQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<HistoryRecord>, AdminStoreError>> + Send + 'a>>;
 
     /// Lists queue records in `query`'s scope/window.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn list_queue(
-        &self,
-        query: &AdminDestinationQuery,
-    ) -> Result<Vec<QueueRecord>, AdminStoreError>;
+    fn list_queue<'a>(
+        &'a self,
+        query: &'a AdminDestinationQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<QueueRecord>, AdminStoreError>> + Send + 'a>>;
 
     /// Fetches one queue record by id, when it exists.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn queue_item(&self, id: &str) -> Result<Option<QueueRecord>, AdminStoreError>;
+    fn queue_item<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<QueueRecord>, AdminStoreError>> + Send + 'a>>;
 
     /// Replays one queue item (resetting it to queued) and appends
     /// `audit`, returning the updated snapshot.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::not_found`] for an unknown id.
-    fn replay_queue_item(
-        &self,
-        id: &str,
+    fn replay_queue_item<'a>(
+        &'a self,
+        id: &'a str,
         at: SystemTime,
-        audit: &AuditRecord,
-    ) -> Result<QueueRecord, AdminStoreError>;
+        audit: &'a AuditRecord,
+    ) -> Pin<Box<dyn Future<Output = Result<QueueRecord, AdminStoreError>> + Send + 'a>>;
 
     /// Lists providers referenced by destinations in `query`'s scope.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn list_providers(
-        &self,
-        query: &AdminProviderQuery,
-    ) -> Result<Vec<ProviderRecord>, AdminStoreError>;
+    fn list_providers<'a>(
+        &'a self,
+        query: &'a AdminProviderQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ProviderRecord>, AdminStoreError>> + Send + 'a>>;
 
     /// Fetches one provider by id, when it exists.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn provider_item(&self, id: &str) -> Result<Option<ProviderRecord>, AdminStoreError>;
+    fn provider_item<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ProviderRecord>, AdminStoreError>> + Send + 'a>>;
 
     /// Full-replace update of one provider, appending `audit`.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::not_found`] for an unknown id.
-    fn update_provider(
-        &self,
-        id: &str,
-        update: &ProviderUpdate,
+    fn update_provider<'a>(
+        &'a self,
+        id: &'a str,
+        update: &'a ProviderUpdate,
         at: SystemTime,
-        audit: &AuditRecord,
-    ) -> Result<ProviderRecord, AdminStoreError>;
+        audit: &'a AuditRecord,
+    ) -> Pin<Box<dyn Future<Output = Result<ProviderRecord, AdminStoreError>> + Send + 'a>>;
 
     /// Lists destination records in `query`'s scope/window.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn list_destinations(
-        &self,
-        query: &AdminDestinationQuery,
-    ) -> Result<Vec<DestinationRecord>, AdminStoreError>;
+    fn list_destinations<'a>(
+        &'a self,
+        query: &'a AdminDestinationQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DestinationRecord>, AdminStoreError>> + Send + 'a>>;
 
     /// Full-replace update of one destination, appending `audit`.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::not_found`] for an unknown id, or
-    /// [`AdminStoreError::invalid`] for an unknown `provider_id`.
-    fn update_destination(
-        &self,
-        id: &str,
-        update: &DestinationUpdate,
+    fn update_destination<'a>(
+        &'a self,
+        id: &'a str,
+        update: &'a DestinationUpdate,
         at: SystemTime,
-        audit: &AuditRecord,
-    ) -> Result<DestinationRecord, AdminStoreError>;
+        audit: &'a AuditRecord,
+    ) -> Pin<Box<dyn Future<Output = Result<DestinationRecord, AdminStoreError>> + Send + 'a>>;
 
     /// Lists templates in `window`.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn list_templates(&self, window: &AdminWindow) -> Result<Vec<TemplateRecord>, AdminStoreError>;
+    fn list_templates<'a>(
+        &'a self,
+        window: &'a AdminWindow,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<TemplateRecord>, AdminStoreError>> + Send + 'a>>;
 
     /// Full-replace update of one template, appending `audit`.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::not_found`] for an unknown id.
-    fn update_template(
-        &self,
-        id: &str,
-        update: &TemplateUpdate,
+    fn update_template<'a>(
+        &'a self,
+        id: &'a str,
+        update: &'a TemplateUpdate,
         at: SystemTime,
-        audit: &AuditRecord,
-    ) -> Result<TemplateRecord, AdminStoreError>;
+        audit: &'a AuditRecord,
+    ) -> Pin<Box<dyn Future<Output = Result<TemplateRecord, AdminStoreError>> + Send + 'a>>;
 
     /// Fetches the retention configuration.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn retention(&self) -> Result<RetentionRecord, AdminStoreError>;
+    fn retention<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<RetentionRecord, AdminStoreError>> + Send + 'a>>;
 
     /// Full-replace update of the retention configuration, appending
     /// `audit`.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn update_retention(
-        &self,
-        update: &RetentionUpdate,
+    fn update_retention<'a>(
+        &'a self,
+        update: &'a RetentionUpdate,
         at: SystemTime,
-        audit: &AuditRecord,
-    ) -> Result<RetentionRecord, AdminStoreError>;
+        audit: &'a AuditRecord,
+    ) -> Pin<Box<dyn Future<Output = Result<RetentionRecord, AdminStoreError>> + Send + 'a>>;
 
     /// Lists audit records matching `query`, newest first.
-    ///
-    /// # Errors
-    /// Returns [`AdminStoreError::unavailable`] when the store cannot
-    /// answer.
-    fn list_audit(&self, query: &AdminAuditQuery) -> Result<Vec<AuditRecord>, AdminStoreError>;
+    fn list_audit<'a>(
+        &'a self,
+        query: &'a AdminAuditQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<AuditRecord>, AdminStoreError>> + Send + 'a>>;
 }
 
 /// A clonable handle to an optional [`AdminStore`], the form registered

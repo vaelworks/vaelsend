@@ -205,10 +205,10 @@ fn authorize_admin(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
     requirement: AdminRequirement,
 ) -> Result<(Actor, Arc<dyn AdminStore>), Response> {
-    let actor = match authenticate_actor_from_request(auth, request) {
+    let actor = match authenticate_actor_from_request(auth, headers) {
         Ok(actor) => actor,
         Err(reason) => {
             audit.emit(&AuditEvent::AuthenticationFailed { reason });
@@ -221,7 +221,7 @@ fn authorize_admin(
         scopes: actor.scopes().to_vec(),
     });
     let (allowed, required_scope) = match requirement {
-        AdminRequirement::Session => (actor.admin_role().is_some(), Scope::History),
+        AdminRequirement::Session => (effective_admin_role(&actor).is_some(), Scope::History),
         AdminRequirement::Read => (
             actor.admin_role().is_some() && actor.can(Scope::History),
             Scope::History,
@@ -249,6 +249,26 @@ fn authorize_admin(
     }
 }
 
+/// The role the session response reports: the actor's *effective*
+/// admin capability, reconciling role with explicit scopes so the
+/// console never shows controls the server would refuse. An
+/// admin-role actor without the `admin` scope reports as `operator`
+/// (replay-capable, no edits); an actor with no read capability at all
+/// (no `history` scope, or sender-class) has no session (`None`).
+fn effective_admin_role(actor: &Actor) -> Option<AdminRole> {
+    let admin_role = actor.admin_role()?;
+    if !actor.can(Scope::History) {
+        return None;
+    }
+    if actor.role() == Role::Admin && actor.can(Scope::Admin) {
+        Some(AdminRole::Admin)
+    } else if admin_role.can_replay() {
+        Some(AdminRole::Operator)
+    } else {
+        Some(AdminRole::Viewer)
+    }
+}
+
 /// Whether the actor may read admin-wide (every destination's data):
 /// admin role **and** admin scope together.
 fn admin_wide(actor: &Actor) -> bool {
@@ -269,11 +289,11 @@ fn destination_scope(actor: &Actor) -> DestinationScope {
 
 // ------------------------------------------------------------------ windows
 
-fn parse_window(request: &AxumRequest) -> Result<AdminWindow, Response> {
+fn parse_window(uri: &laravel::axum::http::Uri) -> Result<AdminWindow, Response> {
     let mut window = AdminWindow::default();
     let mut seen_limit = false;
     let mut seen_offset = false;
-    let query = request.uri().query().unwrap_or_default();
+    let query = uri.query().unwrap_or_default();
     if query.is_empty() {
         return Ok(window);
     }
@@ -903,11 +923,11 @@ struct ReplayDto {
 /// `/v1/admin/queue/<id>/replay`. Ids follow the preview proxy's shape;
 /// anything else is a plain `404` (fail closed, like the proxy).
 fn path_resource_id(
-    request: &AxumRequest,
+    uri: &laravel::axum::http::Uri,
     collection: &str,
     replay: bool,
 ) -> Result<String, Response> {
-    let segments: Vec<&str> = request.uri().path().split('/').collect();
+    let segments: Vec<&str> = uri.path().split('/').collect();
     let shape_ok = if replay {
         segments.len() == 6
             && segments[1] == "v1"
@@ -963,14 +983,14 @@ fn session_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
 ) -> Response {
     let (actor, _store) =
-        match authorize_admin(auth, audit, store, request, AdminRequirement::Session) {
+        match authorize_admin(auth, audit, store, headers, AdminRequirement::Session) {
             Ok(value) => value,
             Err(response) => return response,
         };
-    let Some(role) = actor.admin_role() else {
+    let Some(role) = effective_admin_role(&actor) else {
         return forbidden_response();
     };
     admin_response(
@@ -991,21 +1011,22 @@ pub fn session(
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
 ) -> impl Future<Output = Response> {
-    std::future::ready(session_response(&auth, &audit, &store, &request))
+    std::future::ready(session_response(&auth, &audit, &store, request.headers()))
 }
 
-fn history_response(
+async fn history_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
+    uri: &laravel::axum::http::Uri,
 ) -> Response {
-    let (actor, store) = match authorize_admin(auth, audit, store, request, AdminRequirement::Read)
+    let (actor, store) = match authorize_admin(auth, audit, store, headers, AdminRequirement::Read)
     {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let window = match parse_window(request) {
+    let window = match parse_window(uri) {
         Ok(window) => window,
         Err(response) => return response,
     };
@@ -1014,7 +1035,7 @@ fn history_response(
         scope: scope.clone(),
         window,
     };
-    let mut records = match store.list_history(&query) {
+    let mut records = match store.list_history(&query).await {
         Ok(records) => records,
         Err(error) => return store_error_response(&error),
     };
@@ -1034,29 +1055,28 @@ fn history_response(
 }
 
 /// `GET /v1/admin/history` — newest first, actor-scoped, bounded.
-// Laravel injectors are by-value extractors; the sync handler forwards references.
-#[allow(clippy::needless_pass_by_value)]
-pub fn history(
+pub async fn history(
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
-) -> impl Future<Output = Response> {
-    std::future::ready(history_response(&auth, &audit, &store, &request))
+) -> Response {
+    history_response(&auth, &audit, &store, request.headers(), request.uri()).await
 }
 
-fn queue_response(
+async fn queue_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
+    uri: &laravel::axum::http::Uri,
 ) -> Response {
-    let (actor, store) = match authorize_admin(auth, audit, store, request, AdminRequirement::Read)
+    let (actor, store) = match authorize_admin(auth, audit, store, headers, AdminRequirement::Read)
     {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let window = match parse_window(request) {
+    let window = match parse_window(uri) {
         Ok(window) => window,
         Err(response) => return response,
     };
@@ -1065,7 +1085,7 @@ fn queue_response(
         scope: scope.clone(),
         window,
     };
-    let records = match store.list_queue(&query) {
+    let records = match store.list_queue(&query).await {
         Ok(records) => records,
         Err(error) => return store_error_response(&error),
     };
@@ -1078,29 +1098,28 @@ fn queue_response(
 }
 
 /// `GET /v1/admin/queue` — actor-scoped, bounded.
-// Laravel injectors are by-value extractors; the sync handler forwards references.
-#[allow(clippy::needless_pass_by_value)]
-pub fn queue(
+pub async fn queue(
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
-) -> impl Future<Output = Response> {
-    std::future::ready(queue_response(&auth, &audit, &store, &request))
+) -> Response {
+    queue_response(&auth, &audit, &store, request.headers(), request.uri()).await
 }
 
-fn providers_response(
+async fn providers_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
+    uri: &laravel::axum::http::Uri,
 ) -> Response {
-    let (actor, store) = match authorize_admin(auth, audit, store, request, AdminRequirement::Read)
+    let (actor, store) = match authorize_admin(auth, audit, store, headers, AdminRequirement::Read)
     {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let window = match parse_window(request) {
+    let window = match parse_window(uri) {
         Ok(window) => window,
         Err(response) => return response,
     };
@@ -1117,7 +1136,7 @@ fn providers_response(
                     limit: crate::admin_store::MAX_ADMIN_LIST_LIMIT,
                 },
             };
-            match store.list_destinations(&dest_query) {
+            match store.list_destinations(&dest_query).await {
                 Ok(destinations) => destinations
                     .iter()
                     .filter(|record| scope.allows(&record.name))
@@ -1128,7 +1147,7 @@ fn providers_response(
         }
     };
     let query = AdminProviderQuery { scope, window };
-    let records = match store.list_providers(&query) {
+    let records = match store.list_providers(&query).await {
         Ok(records) => records,
         Err(error) => return store_error_response(&error),
     };
@@ -1144,29 +1163,28 @@ fn providers_response(
 }
 
 /// `GET /v1/admin/providers` — providers of visible destinations.
-// Laravel injectors are by-value extractors; the sync handler forwards references.
-#[allow(clippy::needless_pass_by_value)]
-pub fn providers(
+pub async fn providers(
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
-) -> impl Future<Output = Response> {
-    std::future::ready(providers_response(&auth, &audit, &store, &request))
+) -> Response {
+    providers_response(&auth, &audit, &store, request.headers(), request.uri()).await
 }
 
-fn destinations_response(
+async fn destinations_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
+    uri: &laravel::axum::http::Uri,
 ) -> Response {
-    let (actor, store) = match authorize_admin(auth, audit, store, request, AdminRequirement::Read)
+    let (actor, store) = match authorize_admin(auth, audit, store, headers, AdminRequirement::Read)
     {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let window = match parse_window(request) {
+    let window = match parse_window(uri) {
         Ok(window) => window,
         Err(response) => return response,
     };
@@ -1175,7 +1193,7 @@ fn destinations_response(
         scope: scope.clone(),
         window,
     };
-    let records = match store.list_destinations(&query) {
+    let records = match store.list_destinations(&query).await {
         Ok(records) => records,
         Err(error) => return store_error_response(&error),
     };
@@ -1188,33 +1206,32 @@ fn destinations_response(
 }
 
 /// `GET /v1/admin/destinations` — actor-scoped, bounded.
-// Laravel injectors are by-value extractors; the sync handler forwards references.
-#[allow(clippy::needless_pass_by_value)]
-pub fn destinations(
+pub async fn destinations(
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
-) -> impl Future<Output = Response> {
-    std::future::ready(destinations_response(&auth, &audit, &store, &request))
+) -> Response {
+    destinations_response(&auth, &audit, &store, request.headers(), request.uri()).await
 }
 
-fn templates_response(
+async fn templates_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
+    uri: &laravel::axum::http::Uri,
 ) -> Response {
-    let (_actor, store) = match authorize_admin(auth, audit, store, request, AdminRequirement::Read)
+    let (_actor, store) = match authorize_admin(auth, audit, store, headers, AdminRequirement::Read)
     {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let window = match parse_window(request) {
+    let window = match parse_window(uri) {
         Ok(window) => window,
         Err(response) => return response,
     };
-    let records = match store.list_templates(&window) {
+    let records = match store.list_templates(&window).await {
         Ok(records) => records,
         Err(error) => return store_error_response(&error),
     };
@@ -1227,58 +1244,56 @@ fn templates_response(
 }
 
 /// `GET /v1/admin/templates` — viewer+ (history scope), bounded.
-// Laravel injectors are by-value extractors; the sync handler forwards references.
-#[allow(clippy::needless_pass_by_value)]
-pub fn templates(
+pub async fn templates(
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
-) -> impl Future<Output = Response> {
-    std::future::ready(templates_response(&auth, &audit, &store, &request))
+) -> Response {
+    templates_response(&auth, &audit, &store, request.headers(), request.uri()).await
 }
 
-fn retention_response(
+async fn retention_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
+    _uri: &laravel::axum::http::Uri,
 ) -> Response {
-    let (_actor, store) = match authorize_admin(auth, audit, store, request, AdminRequirement::Read)
+    let (_actor, store) = match authorize_admin(auth, audit, store, headers, AdminRequirement::Read)
     {
         Ok(value) => value,
         Err(response) => return response,
     };
-    match store.retention() {
+    match store.retention().await {
         Ok(record) => admin_response(200, retention_dto(&record)),
         Err(error) => store_error_response(&error),
     }
 }
 
 /// `GET /v1/admin/retention` — viewer+ (history scope).
-// Laravel injectors are by-value extractors; the sync handler forwards references.
-#[allow(clippy::needless_pass_by_value)]
-pub fn retention(
+pub async fn retention(
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
-) -> impl Future<Output = Response> {
-    std::future::ready(retention_response(&auth, &audit, &store, &request))
+) -> Response {
+    retention_response(&auth, &audit, &store, request.headers(), request.uri()).await
 }
 
-fn audit_list_response(
+async fn audit_list_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
+    uri: &laravel::axum::http::Uri,
 ) -> Response {
-    let (actor, store) = match authorize_admin(auth, audit, store, request, AdminRequirement::Read)
+    let (actor, store) = match authorize_admin(auth, audit, store, headers, AdminRequirement::Read)
     {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let window = match parse_window(request) {
+    let window = match parse_window(uri) {
         Ok(window) => window,
         Err(response) => return response,
     };
@@ -1289,7 +1304,7 @@ fn audit_list_response(
         actor_id: actor.application_id().to_owned(),
         destination_scope: destination_scope(&actor),
     };
-    let mut records = match store.list_audit(&query) {
+    let mut records = match store.list_audit(&query).await {
         Ok(records) => records,
         Err(error) => return store_error_response(&error),
     };
@@ -1310,35 +1325,34 @@ fn audit_list_response(
 }
 
 /// `GET /v1/admin/audit` — newest first; admin-wide or actor-scoped.
-// Laravel injectors are by-value extractors; the sync handler forwards references.
-#[allow(clippy::needless_pass_by_value)]
-pub fn audit_list(
+pub async fn audit_list(
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
-) -> impl Future<Output = Response> {
-    std::future::ready(audit_list_response(&auth, &audit, &store, &request))
+) -> Response {
+    audit_list_response(&auth, &audit, &store, request.headers(), request.uri()).await
 }
 
 // -------------------------------------------------------------- replay (POST)
 
-fn replay_response(
+async fn replay_response(
     auth: &AuthConfig,
     audit: &AuditSinkHandle,
     store: &AdminStoreHandle,
-    request: &AxumRequest,
+    headers: &laravel::axum::http::HeaderMap,
+    uri: &laravel::axum::http::Uri,
 ) -> Response {
     let (actor, store) =
-        match authorize_admin(auth, audit, store, request, AdminRequirement::Replay) {
+        match authorize_admin(auth, audit, store, headers, AdminRequirement::Replay) {
             Ok(value) => value,
             Err(response) => return response,
         };
-    let id = match path_resource_id(request, "queue", true) {
+    let id = match path_resource_id(uri, "queue", true) {
         Ok(id) => id,
         Err(response) => return response,
     };
-    let item = match store.queue_item(&id) {
+    let item = match store.queue_item(&id).await {
         Ok(Some(item)) => item,
         Ok(None) => return not_found_response(),
         Err(error) => return store_error_response(&error),
@@ -1363,7 +1377,7 @@ fn replay_response(
         "Manual replay confirmed by operator",
         at,
     );
-    match store.replay_queue_item(&id, at, &audit_record) {
+    match store.replay_queue_item(&id, at, &audit_record).await {
         Ok(updated) => admin_response(
             202,
             ReplayDto {
@@ -1378,15 +1392,13 @@ fn replay_response(
 
 /// `POST /v1/admin/queue/{id}/replay` — operator+ with `history` scope,
 /// only for destinations in the actor's allowlist. No body is read.
-// Laravel injectors are by-value extractors; the sync handler forwards references.
-#[allow(clippy::needless_pass_by_value)]
-pub fn replay_queue_item(
+pub async fn replay_queue_item(
     auth: Inject<AuthConfig>,
     audit: Inject<AuditSinkHandle>,
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
-) -> impl Future<Output = Response> {
-    std::future::ready(replay_response(&auth, &audit, &store, &request))
+) -> Response {
+    replay_response(&auth, &audit, &store, request.headers(), request.uri()).await
 }
 
 // ---------------------------------------------------------------- PUT parsers
@@ -1548,12 +1560,17 @@ pub async fn update_provider(
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
 ) -> Response {
-    let (actor, store) =
-        match authorize_admin(&auth, &audit, &store, &request, AdminRequirement::Edit) {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-    let id = match path_resource_id(&request, "providers", false) {
+    let (actor, store) = match authorize_admin(
+        &auth,
+        &audit,
+        &store,
+        request.headers(),
+        AdminRequirement::Edit,
+    ) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let id = match path_resource_id(request.uri(), "providers", false) {
         Ok(id) => id,
         Err(response) => return response,
     };
@@ -1575,7 +1592,7 @@ pub async fn update_provider(
         "Provider updated by administrator",
         at,
     );
-    match store.update_provider(&id, &update, at, &audit_record) {
+    match store.update_provider(&id, &update, at, &audit_record).await {
         Ok(record) => admin_response(200, provider_dto(&record)),
         Err(error) => store_error_response(&error),
     }
@@ -1588,12 +1605,17 @@ pub async fn update_destination(
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
 ) -> Response {
-    let (actor, store) =
-        match authorize_admin(&auth, &audit, &store, &request, AdminRequirement::Edit) {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-    let id = match path_resource_id(&request, "destinations", false) {
+    let (actor, store) = match authorize_admin(
+        &auth,
+        &audit,
+        &store,
+        request.headers(),
+        AdminRequirement::Edit,
+    ) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let id = match path_resource_id(request.uri(), "destinations", false) {
         Ok(id) => id,
         Err(response) => return response,
     };
@@ -1605,7 +1627,7 @@ pub async fn update_destination(
         Ok(update) => update,
         Err(response) => return response,
     };
-    match store.provider_item(&update.provider_id) {
+    match store.provider_item(&update.provider_id).await {
         Ok(Some(_)) => {}
         Ok(None) => return validation_response("provider_id"),
         Err(error) => return store_error_response(&error),
@@ -1620,7 +1642,10 @@ pub async fn update_destination(
         "Destination updated by administrator",
         at,
     );
-    match store.update_destination(&id, &update, at, &audit_record) {
+    match store
+        .update_destination(&id, &update, at, &audit_record)
+        .await
+    {
         Ok(record) => admin_response(200, destination_dto(&record)),
         Err(error) => store_error_response(&error),
     }
@@ -1633,12 +1658,17 @@ pub async fn update_template(
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
 ) -> Response {
-    let (actor, store) =
-        match authorize_admin(&auth, &audit, &store, &request, AdminRequirement::Edit) {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-    let id = match path_resource_id(&request, "templates", false) {
+    let (actor, store) = match authorize_admin(
+        &auth,
+        &audit,
+        &store,
+        request.headers(),
+        AdminRequirement::Edit,
+    ) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let id = match path_resource_id(request.uri(), "templates", false) {
         Ok(id) => id,
         Err(response) => return response,
     };
@@ -1660,7 +1690,7 @@ pub async fn update_template(
         "Template updated by administrator",
         at,
     );
-    match store.update_template(&id, &update, at, &audit_record) {
+    match store.update_template(&id, &update, at, &audit_record).await {
         Ok(record) => admin_response(200, template_dto(&record)),
         Err(error) => store_error_response(&error),
     }
@@ -1673,11 +1703,16 @@ pub async fn update_retention(
     store: Inject<AdminStoreHandle>,
     request: AxumRequest,
 ) -> Response {
-    let (actor, store) =
-        match authorize_admin(&auth, &audit, &store, &request, AdminRequirement::Edit) {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
+    let (actor, store) = match authorize_admin(
+        &auth,
+        &audit,
+        &store,
+        request.headers(),
+        AdminRequirement::Edit,
+    ) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let fields = match read_strict_object(request).await {
         Ok(fields) => fields,
         Err(response) => return response,
@@ -1696,7 +1731,7 @@ pub async fn update_retention(
         "Retention updated by administrator",
         at,
     );
-    match store.update_retention(&update, at, &audit_record) {
+    match store.update_retention(&update, at, &audit_record).await {
         Ok(record) => admin_response(200, retention_dto(&record)),
         Err(error) => store_error_response(&error),
     }
@@ -1715,10 +1750,11 @@ mod tests {
 
     #[test]
     fn window_parsing_is_bounded_and_strict() {
-        let default = parse_window(&request_with_uri("/v1/admin/history")).unwrap();
+        let default = parse_window(request_with_uri("/v1/admin/history").uri()).unwrap();
         assert_eq!(default.limit, crate::admin_store::DEFAULT_ADMIN_LIST_LIMIT);
         assert_eq!(default.offset, 0);
-        let page = parse_window(&request_with_uri("/v1/admin/history?limit=5&offset=2")).unwrap();
+        let page =
+            parse_window(request_with_uri("/v1/admin/history?limit=5&offset=2").uri()).unwrap();
         assert_eq!((page.limit, page.offset), (5, 2));
         for bad in [
             "/v1/admin/history?limit=0",
@@ -1729,7 +1765,7 @@ mod tests {
             "/v1/admin/history?limit=1&limit=2",
             "/v1/admin/history?limit",
         ] {
-            assert!(parse_window(&request_with_uri(bad)).is_err(), "{bad}");
+            assert!(parse_window(request_with_uri(bad).uri()).is_err(), "{bad}");
         }
     }
 

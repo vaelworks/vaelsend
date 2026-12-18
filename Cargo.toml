@@ -25,6 +25,7 @@ missing_errors_doc = "allow"
 
 [workspace.dependencies]
 vaelsend-core = { path = "crates/vaelsend-core" }
+vaelsend-ledger = { path = "crates/vaelsend-ledger" }
 neotales-dbapi = { version = "=0.1.2" }
 neotales-dbapi-sqlite = { version = "=0.1.2" }
 neotales-migration = { version = "=0.1.2" }
