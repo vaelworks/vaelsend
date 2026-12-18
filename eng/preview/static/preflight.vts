@@ -170,6 +170,20 @@ function staticChecks(): void {
     immutableBlock.includes('add_header Content-Security-Policy')
     && immutableBlock.includes('add_header X-Content-Type-Options')
     && immutableBlock.includes('add_header Strict-Transport-Security'));
+  const rootStart = nginx.indexOf('location = / {');
+  const rootBlock = rootStart >= 0
+    ? nginx.slice(rootStart, nginx.indexOf('\n        }', rootStart))
+    : '';
+  check('nginx root: internal redirect to /index.html with method guard (query preserved by rewrite)',
+    rootBlock.includes('rewrite ^ /index.html last;')
+    && rootBlock.includes('if ($request_method !~ ^(GET|HEAD)$)'));
+  const fallbackStart = nginx.indexOf('location / {');
+  const fallbackBlock = fallbackStart >= 0
+    ? nginx.slice(fallbackStart, nginx.indexOf('\n        }', fallbackStart))
+    : '';
+  check('nginx SPA fallback: internal redirect to /index.html only, no direct dir-index serve',
+    fallbackBlock.includes('try_files $uri /index.html;')
+    && !nginx.includes('$uri/index.html'));
   check('nginx: SPA fallback is GET/HEAD only', nginx.includes('if ($request_method !~ ^(GET|HEAD)$)'));
 
   // --- docs carry the runbook invariants ----------------------------------------
@@ -183,6 +197,10 @@ function staticChecks(): void {
     && readme.includes('--network none') && readme.includes('docker exec')
     && readme.includes('http://127.0.0.1:8081')
     && !readme.includes('-p 127.0.0.1:18081') && !readme.includes('docker rm -f'));
+  check('docs: smoke asserts root/index/SPA identical digest with one no-cache header',
+    readme.includes('/vaelsend-static-spa-check')
+    && readme.includes('sha256sum index.html')
+    && readme.includes('Cache-Control: no-cache'));
   check('docs: smoke enforces nonempty enumeration, per-asset header and digest',
     readme.includes('test -s "$ASSETS"')
     && readme.includes('exactly one correct `Cache-Control` header per immutable asset')

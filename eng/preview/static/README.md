@@ -251,6 +251,30 @@ while IFS= read -r file; do
   esac
 done < "$ASSETS"
 
+# Root, index, and SPA fallback: identical body digest + exactly one
+# no-cache header each (regression: `/` once returned 200 HTML
+# without no-cache by bypassing the index location). Edge refusals
+# are re-asserted here too, all before cutover:
+sudo docker exec vaelsend-static-smoke sh -c '
+set -eu
+cd /srv/vaelsend-static
+expected=$(sha256sum index.html | cut -d" " -f1)
+for p in / /index.html /vaelsend-static-spa-check; do
+  headers=$(wget -S -O /tmp/smoke-body "http://127.0.0.1:8081$p" 2>&1 >/dev/null)
+  test "$(printf "%s\n" "$headers" | grep -ci "^Cache-Control:")" = 1
+  printf "%s\n" "$headers" | grep -qi "^Cache-Control: no-cache"
+  test "$(sha256sum /tmp/smoke-body | cut -d" " -f1)" = "$expected"
+done
+for p in /v1 /v1/admin/history /v1/notifications /up /health /healthz; do
+  if wget -qO- "http://127.0.0.1:8081$p" >/dev/null 2>&1; then
+    echo "FAIL $p unexpectedly succeeded"; exit 1
+  fi
+done
+wget -S -O- --post-data=x http://127.0.0.1:8081/index.html \
+  >/dev/null 2>/tmp/smoke-post-headers || true
+grep -q "405" /tmp/smoke-post-headers
+' || fail=1
+
 # Digest: in-container file hashes must diff-clean against the
 # staged ui-build hashes (all assets, currently 32).
 EXPECTED=$(mktemp); ACTUAL=$(mktemp)
@@ -279,7 +303,11 @@ staged `ui-build/`; **every** asset fetched successfully
 (status/body); every immutable asset carries exactly one correct
 `Cache-Control` header (`public, max-age=31536000, immutable` — no
 duplicate max-age); container digests diff-clean against staged
-hashes. Any failure means do not deploy; fix the image/context,
+hashes. Root, index, and SPA-fallback responses must also share the
+`index.html` body digest with exactly one `no-cache` header each,
+and the edge refusals (`/v1` + health `404`, static `POST` `405`)
+must hold inside the isolated container. Any failure means do not
+deploy; fix the image/context,
 never host permissions, and never force-clean other resources.
 
 ### Step 3 — start via Compose (only after the smoke passes)
@@ -299,7 +327,8 @@ hard stop: roll back first, investigate second.
 
 | Probe | Expected |
 |---|---|
-| `GET https://$VAELSEND_STATIC_HOST/` | `200` HTML shell; certificate validates against the fleet wildcard (no `-k`) |
+| `GET https://$VAELSEND_STATIC_HOST/` and `GET /index.html` | Both `200` with identical body digest and exactly one `Cache-Control: no-cache` header each; certificate validates against the fleet wildcard (no `-k`) |
+| `GET` an unknown SPA route | `200`, same body digest and single `no-cache` header as `/` and `/index.html` (internal redirect, never a direct directory-index serve) |
 | Browser load of the UI | Shell boots, no CSP console errors; runtime API calls fail by design (refused below) |
 | Hashed asset under `/_app/immutable/` | `200` with long-lived immutable caching |
 | `GET /v1`, `GET /v1/admin/history`, `POST /v1/notifications` | `404` at the edge — refused, nothing upstream exists to receive them |
