@@ -83,6 +83,68 @@ pub struct ScheduleAsyncRequest<'a> {
 }
 
 impl DurableRuntime {
+    /// Applies one explicit per-request failover mapping: rejects when
+    /// unusable (disabled failover, collision, unauthorized or disabled
+    /// target, unconfigured, or incompatible format) instead of silently
+    /// dropping it. The target's persisted destination/provider enabled
+    /// state is checked here, before admission.
+    async fn apply_explicit_failover(
+        &self,
+        actor: &Actor,
+        notification: &Notification,
+        mut delivery: PlannedDelivery,
+        to: String,
+    ) -> LedgerResult<PlannedDelivery> {
+        if !self.storage.failover_enabled {
+            return Err(validation("invalid_failover", "failover is not enabled"));
+        }
+        if to == delivery.destination || notification.destinations.contains(&to) {
+            return Err(validation(
+                "invalid_failover",
+                "failover destination collides with a requested destination",
+            ));
+        }
+        if !actor.allows_destination(&to) {
+            return Err(validation(
+                "destination_not_allowed",
+                "actor may not fail over to this destination",
+            ));
+        }
+        // Persisted destination/provider enabled state gates the
+        // explicit fallback too: a disabled target is rejected
+        // before admission (never silently dropped, never stored).
+        self.check_destinations_enabled(std::slice::from_ref(&to))
+            .await?;
+        let follow_kind = self.destinations.get(&to).ok_or_else(|| {
+            validation(
+                "destination_not_configured",
+                "destination is not configured",
+            )
+        })?;
+        let mut clone = notification.clone();
+        clone.destinations = vec![to.clone()];
+        let follow_plan = self.dispatcher.preflight(&clone).map_err(|_| {
+            validation(
+                "invalid_failover",
+                "failover destination cannot represent any supplied format",
+            )
+        })?;
+        let follow_format = follow_plan.selected_format(&to).ok_or_else(|| {
+            validation(
+                "invalid_failover",
+                "failover destination cannot represent any supplied format",
+            )
+        })?;
+        let failover = FailoverPlan::new(
+            to,
+            follow_kind.as_str(),
+            follow_format.as_str(),
+            actor.application_id().to_owned(),
+        )?;
+        delivery = delivery.with_failover(failover);
+        Ok(delivery)
+    }
+
     /// Builds planned deliveries for `notification` from the preflight
     /// `plan`, applying failover mappings (per-request overrides first,
     /// then the static operator map) only when failover is enabled and
@@ -124,48 +186,9 @@ impl DurableRuntime {
                 .and_then(|overrides| overrides.get(destination))
                 .cloned();
             if let Some(to) = explicit_target {
-                if !self.storage.failover_enabled {
-                    return Err(validation("invalid_failover", "failover is not enabled"));
-                }
-                if to == *destination || notification.destinations.contains(&to) {
-                    return Err(validation(
-                        "invalid_failover",
-                        "failover destination collides with a requested destination",
-                    ));
-                }
-                if !actor.allows_destination(&to) {
-                    return Err(validation(
-                        "destination_not_allowed",
-                        "actor may not fail over to this destination",
-                    ));
-                }
-                let follow_kind = self.destinations.get(&to).ok_or_else(|| {
-                    validation(
-                        "destination_not_configured",
-                        "destination is not configured",
-                    )
-                })?;
-                let mut clone = notification.clone();
-                clone.destinations = vec![to.clone()];
-                let follow_plan = self.dispatcher.preflight(&clone).map_err(|_| {
-                    validation(
-                        "invalid_failover",
-                        "failover destination cannot represent any supplied format",
-                    )
-                })?;
-                let follow_format = follow_plan.selected_format(&to).ok_or_else(|| {
-                    validation(
-                        "invalid_failover",
-                        "failover destination cannot represent any supplied format",
-                    )
-                })?;
-                let failover = FailoverPlan::new(
-                    to,
-                    follow_kind.as_str(),
-                    follow_format.as_str(),
-                    actor.application_id().to_owned(),
-                )?;
-                delivery = delivery.with_failover(failover);
+                delivery = self
+                    .apply_explicit_failover(actor, notification, delivery, to)
+                    .await?;
             } else if self.storage.failover_enabled {
                 let target = self
                     .storage

@@ -17,8 +17,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use vaelsend_server::{
-    AuditSinkHandle, DurableRuntime, SecretReferenceResolver, SecretResolveError, ServerConfig,
-    build_router_with_durable, open_runtime, parse_config_str_with_resolver,
+    AdminStoreHandle, AuditSinkHandle, DurableRuntime, LedgerAdminStore, SecretReferenceResolver,
+    SecretResolveError, ServerConfig, build_router_with_durable,
+    build_router_with_durable_and_admin_store, open_runtime, parse_config_str_with_resolver,
 };
 
 const SENDER_TOKEN: &str = "synthetic-sender-token";
@@ -92,17 +93,30 @@ fn make_config(
     storage_path: &std::path::Path,
     storage_extra: &str,
 ) -> ServerConfig {
+    let typed: Vec<(&str, &str, &str)> = destinations
+        .iter()
+        .map(|(name, path)| (*name, "webhook", *path))
+        .collect();
+    make_typed_config(fixture_port, &typed, storage_path, storage_extra)
+}
+
+fn make_typed_config(
+    fixture_port: u16,
+    destinations: &[(&str, &str, &str)],
+    storage_path: &std::path::Path,
+    storage_extra: &str,
+) -> ServerConfig {
     let destinations_toml: Vec<String> = destinations
         .iter()
-        .map(|(name, path)| {
+        .map(|(name, kind, path)| {
             format!(
-                "[[destinations]]\nname = \"{name}\"\nkind = \"webhook\"\nurl = \"http://127.0.0.1:{fixture_port}{path}\"\n"
+                "[[destinations]]\nname = \"{name}\"\nkind = \"{kind}\"\nurl = \"http://127.0.0.1:{fixture_port}{path}\"\n"
             )
         })
         .collect();
     let names: Vec<String> = destinations
         .iter()
-        .map(|(name, _)| format!("\"{name}\""))
+        .map(|(name, _, _)| format!("\"{name}\""))
         .collect();
     let allowlist = names.join(", ");
     let text = format!(
@@ -319,6 +333,61 @@ async fn start_durable(mut config: ServerConfig) -> StartedServer {
         worker,
         server,
     }
+}
+
+/// Starts a durable server with the persisted `LedgerAdminStore`
+/// wired into the runtime (mirroring the binary), so dispatch
+/// enablement checks consult real SQLite admin settings.
+async fn start_durable_with_admin_store(mut config: ServerConfig) -> StartedServer {
+    let (runtime, sink) = open_runtime(&config, AuditSinkHandle::noop())
+        .await
+        .unwrap();
+    let adapter = LedgerAdminStore::from_ledger_and_destinations(
+        Arc::clone(runtime.ledger()),
+        &config.destinations,
+    )
+    .await
+    .unwrap();
+    let admin_handle = AdminStoreHandle::from_shared(adapter);
+    let runtime = runtime.with_admin_store(admin_handle.clone());
+    let worker = runtime.spawn_worker();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind: SocketAddr = listener.local_addr().unwrap();
+    config.bind = bind;
+    let router = build_router_with_durable_and_admin_store(
+        config,
+        sink.as_arc(),
+        Some(Arc::clone(&runtime)),
+        admin_handle,
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let _ = laravel::axum::serve(listener, router).await;
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    StartedServer {
+        base: format!("http://{bind}"),
+        runtime,
+        worker,
+        server,
+    }
+}
+
+async fn admin_put(base: &str, path: &str, token: &str, body: &Value) -> (u16, Value) {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let response = client
+        .put(format!("{base}{path}"))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    (status, value)
 }
 
 async fn post_json(
@@ -1180,6 +1249,205 @@ async fn async_explicit_failover_collision_and_incompatible_rejected_before_admi
     }
     assert_eq!(hits(&captured, "/gone"), 0);
     assert_eq!(hits(&captured, "/ok"), 0);
+
+    server.worker.abort();
+    server.server.abort();
+}
+
+async fn assert_provider_disabled_rejected(
+    server: &StartedServer,
+    captured: &Arc<Mutex<Vec<Captured>>>,
+) {
+    let schedule = |key: &str| {
+        json!({
+            "notification": {
+                "title": "t",
+                "body": "b",
+                "destinations": ["dest-primary"],
+            },
+            "idempotency_key": key,
+            "failover": {"dest-primary": "dest-backup"},
+        })
+    };
+    // Re-enable the destination, then disable its provider instead.
+    let (status, body) = admin_put(
+        &server.base,
+        "/v1/admin/destinations/dest-dest-backup",
+        ADMIN_TOKEN,
+        &json!({
+            "name": "dest-backup",
+            "kind": "slack",
+            "provider_id": "prov-slack",
+            "routing_ref": "vault:destinations/dest-backup",
+            "enabled": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = admin_put(
+        &server.base,
+        "/v1/admin/providers/prov-slack",
+        ADMIN_TOKEN,
+        &json!({
+            "name": "Slack provider",
+            "kind": "slack",
+            "credential_ref": "vault:providers/slack",
+            "enabled": false,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enabled"], false);
+    let (status, _, denied) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(ADMIN_TOKEN),
+        &schedule("fo-disabled-provider"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 422, "{denied}");
+    assert_eq!(denied["error"]["code"], "destination_disabled");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        hits(captured, "/gone"),
+        1,
+        "provider-disabled batch must send nothing"
+    );
+    assert_eq!(
+        hits(captured, "/ok"),
+        1,
+        "provider-disabled batch must send nothing"
+    );
+    assert!(
+        server
+            .runtime
+            .ledger()
+            .get_by_idempotency("admin-app", "fo-disabled-provider")
+            .await
+            .unwrap()
+            .is_none(),
+        "provider-disabled batch must not be stored"
+    );
+
+    // The primary (different provider) is unaffected: a plain schedule
+    // to it is still admitted and attempted.
+    let plain = json!({
+        "notification": {
+            "title": "t",
+            "body": "b",
+            "destinations": ["dest-primary"],
+        },
+        "idempotency_key": "fo-primary-still-enabled",
+    });
+    let (status, _, accepted) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(ADMIN_TOKEN),
+        &plain,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    wait_for_hits(captured, "/gone", 2).await;
+}
+
+#[tokio::test]
+async fn explicit_failover_to_disabled_target_rejected_before_admission() {
+    let (port, captured) = start_fixture().await;
+    let path = temp_storage_path("disabled-backup");
+    let storage = ASYNC_STORAGE.replace(
+        "retry_enabled = true\n",
+        "retry_enabled = true\nfailover_enabled = true\n",
+    );
+    // Primary (webhook) and backup (slack) use different providers, so
+    // disabling the backup provider cannot gate the primary check.
+    let config = make_typed_config(
+        port,
+        &[
+            ("dest-primary", "webhook", "/gone"),
+            ("dest-backup", "slack", "/ok"),
+        ],
+        &path,
+        &storage,
+    );
+    let server = start_durable_with_admin_store(config).await;
+    let schedule = |key: &str| {
+        json!({
+            "notification": {
+                "title": "t",
+                "body": "b",
+                "destinations": ["dest-primary"],
+            },
+            "idempotency_key": key,
+            "failover": {"dest-primary": "dest-backup"},
+        })
+    };
+
+    // Baseline: both enabled, explicit failover admitted and completed.
+    let (status, _, accepted) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(ADMIN_TOKEN),
+        &schedule("fo-enabled-1"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let enabled_id = accepted["notification_id"].as_str().unwrap().to_owned();
+    wait_for_status(&server.base, ADMIN_TOKEN, &enabled_id, "completed").await;
+    assert_eq!(hits(&captured, "/gone"), 1);
+    assert_eq!(hits(&captured, "/ok"), 1);
+
+    // Class 1: backup destination disabled in persisted settings.
+    let (status, body) = admin_put(
+        &server.base,
+        "/v1/admin/destinations/dest-dest-backup",
+        ADMIN_TOKEN,
+        &json!({
+            "name": "dest-backup",
+            "kind": "slack",
+            "provider_id": "prov-slack",
+            "routing_ref": "vault:destinations/dest-backup",
+            "enabled": false,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enabled"], false);
+    let (status, _, denied) = post_json(
+        &server.base,
+        "/v1/notifications/async",
+        Some(ADMIN_TOKEN),
+        &schedule("fo-disabled-dest"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 422, "{denied}");
+    assert_eq!(denied["error"]["code"], "destination_disabled");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        hits(&captured, "/gone"),
+        1,
+        "rejected batch must send nothing"
+    );
+    assert_eq!(
+        hits(&captured, "/ok"),
+        1,
+        "rejected batch must send nothing"
+    );
+    assert!(
+        server
+            .runtime
+            .ledger()
+            .get_by_idempotency("admin-app", "fo-disabled-dest")
+            .await
+            .unwrap()
+            .is_none(),
+        "disabled-target batch must not be stored"
+    );
+
+    assert_provider_disabled_rejected(&server, &captured).await;
 
     server.worker.abort();
     server.server.abort();
