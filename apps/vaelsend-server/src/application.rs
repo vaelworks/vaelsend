@@ -6,8 +6,17 @@
 //! would mutate JSON input (`TrimStrings`,
 //! `ConvertEmptyStringsToNull`), spoof form methods, or answer CORS
 //! preflights are removed so request bodies reach the
-//! handler byte-for-byte and strict validation decides validity. A 1 MiB
-//! transport cap bounds memory before the handler's own 16 KiB limit.
+//! handler byte-for-byte and strict validation decides validity.
+//!
+//! The framework body limit is explicitly disabled (`LimitBody::none()`):
+//! Laravel checks a declared `Content-Length` against that limit at
+//! routing time, before middleware or the handler run, which would
+//! answer oversized unauthenticated requests with a framework `413`
+//! instead of the handler's uniform `401`. With it disabled, the
+//! handler gates authentication first and only then reads the body
+//! under its own 1 MiB transport cap (before the 16 KiB notification
+//! limit). The `/up` health route stays public either way: only the
+//! `POST /v1/notifications` handler checks credentials.
 
 use laravel::Application;
 use laravel::axum::Router as AxumRouter;
@@ -20,13 +29,9 @@ use vaelsend_core::Dispatcher;
 use crate::config_file::ServerConfig;
 use crate::handler;
 
-/// Hard transport cap on request bodies read into memory (1 MiB). The
-/// notification-level bound is stricter (16 KiB, `payload_too_large`);
-/// this cap only bounds memory for bodies far beyond any valid request.
-const MAX_TRANSPORT_BODY_BYTES: usize = 1024 * 1024;
-
 /// Builds the Laravel application for `config`, registering the
-/// [`Dispatcher`] service the notification handler injects.
+/// [`Dispatcher`] and [`AuthConfig`](crate::config_file::AuthConfig)
+/// services the notification handler injects.
 ///
 /// # Errors
 /// Returns an error when the configured destinations cannot build a
@@ -36,6 +41,7 @@ pub fn build_application(
 ) -> Result<Application, Box<dyn std::error::Error + Send + Sync>> {
     let bind = config.bind;
     let app_url = format!("http://{bind}");
+    let auth = config.auth;
     let dispatcher = Dispatcher::new(config.destinations, &config.delivery)
         .map_err(|_| std::io::Error::other("invalid destination configuration"))?;
 
@@ -52,10 +58,13 @@ pub fn build_application(
             middleware.remove::<SpoofMethods>();
             middleware.remove::<TrimStrings>();
             middleware.remove::<ConvertEmptyStringsToNull>();
-            middleware.append(LimitBody::bytes(MAX_TRANSPORT_BODY_BYTES));
+            // No framework body limit (see the module docs): the handler
+            // authenticates first, then reads under its own 1 MiB cap.
+            middleware.append(LimitBody::none());
         })
         .with_services(move |services| {
             services.instance(dispatcher);
+            services.instance(auth);
         })
         .with_routing(|routing, _config| {
             routing.health("/up");

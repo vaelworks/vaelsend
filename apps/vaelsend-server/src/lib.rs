@@ -14,4 +14,7 @@ pub mod config_file;
 pub mod handler;
 
 pub use application::{build_application, build_router};
-pub use config_file::{ServerConfig, load_config};
+pub use config_file::{
+    AuthConfig, BearerToken, ConfigLoadError, MAX_SECRET_FILE_BYTES, ServerConfig,
+    constant_time_eq, load_config, parse_config_str,
+};

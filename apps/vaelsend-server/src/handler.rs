@@ -1,10 +1,14 @@
 //! `POST /v1/notifications` handler.
 //!
-//! A thin Laravel handler: content-type gate, strict parsing/validation
-//! via `vaelsend-core` (before any send), then one bounded dispatch
-//! batch. Validation failures return the stable error envelope; a
-//! completed batch always returns `200` with per-destination results,
-//! even when every delivery failed.
+//! A thin Laravel handler: when bearer auth is configured, the
+//! `Authorization` gate runs first — before the content-type check and
+//! before the body is read at all, so oversized or malformed bodies from
+//! unauthenticated callers still get the uniform `401` and send nothing.
+//! Then: content-type gate, strict parsing/validation via
+//! `vaelsend-core` (before any send), then one bounded dispatch batch.
+//! Validation failures return the stable error envelope; a completed
+//! batch always returns `200` with per-destination results, even when
+//! every delivery failed.
 //!
 //! The handler takes the raw Axum request (re-exported by laravel-rust)
 //! rather than Laravel's `Request`, whose body preload would parse the
@@ -18,6 +22,8 @@ use laravel::container::Inject;
 use laravel::prelude::*;
 use serde::Serialize;
 use vaelsend_core::{DestinationResult, Dispatcher, parse_notification};
+
+use crate::config_file::AuthConfig;
 
 /// Error envelope: `{"error": {"code", "message", "field"?, "destination"?}}`.
 #[derive(Debug, Serialize)]
@@ -66,6 +72,48 @@ fn error_response(
         .into_response()
 }
 
+/// The single uniform authentication-failure response: every failure
+/// mode (absent, wrong, malformed, or duplicate credentials) returns
+/// exactly this, so responses reveal nothing about which check failed.
+fn unauthorized_response() -> Response {
+    let mut response = error_response(401, "unauthorized", "unauthorized", None, None);
+    response.headers_mut().insert(
+        laravel::axum::http::header::WWW_AUTHENTICATE,
+        laravel::axum::http::HeaderValue::from_static("Bearer"),
+    );
+    response
+}
+
+/// Extracts the token from one `Authorization` header value of the exact
+/// shape `Bearer <token>`: the scheme is case-insensitive, followed by
+/// exactly one space and a non-empty run of visible ASCII other than
+/// space. Anything else (another scheme, missing or extra words, a tab
+/// separator, leading or doubled spaces) is malformed.
+fn extract_bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    if token.is_empty() || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return None;
+    }
+    Some(token)
+}
+
+/// Returns the token presented by the request's single `Authorization`
+/// header, or `None` when the header is absent, duplicated, not valid
+/// header text, or malformed. Duplicate headers are an authentication
+/// failure even if one of them carries the right token.
+fn presented_bearer_token(request: &AxumRequest) -> Option<String> {
+    let mut values = request.headers().get_all("authorization").iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let value = first.to_str().ok()?;
+    extract_bearer_token(value).map(ToOwned::to_owned)
+}
+
 fn is_json_content_type(value: Option<&str>) -> bool {
     let Some(value) = value else { return false };
     let essence = value.split(';').next().unwrap_or_default().trim();
@@ -73,6 +121,14 @@ fn is_json_content_type(value: Option<&str>) -> bool {
 }
 
 /// Validates and fans out one notification batch.
+///
+/// When bearer auth is configured, this first requires exactly one
+/// well-formed `Authorization: Bearer <token>` header matching the
+/// configured token (constant-time comparison). Absent, wrong,
+/// malformed, or duplicate credentials all get the same `401`
+/// `unauthorized` envelope with `WWW-Authenticate: Bearer`, before the
+/// body is read — including for oversized bodies — and nothing is sent.
+/// With local-trust auth (the default) no credential is checked.
 ///
 /// Request body (JSON, at most 16 KiB): the paired non-blank `title`/
 /// `body` text fallback and/or typed variants (`markdown`, `html`,
@@ -85,7 +141,22 @@ fn is_json_content_type(value: Option<&str>) -> bool {
 /// per destination). A completed batch returns `200` with ordered
 /// `accepted`/`rejected`/`unknown` results, each reporting its
 /// `selected_format`.
-pub async fn create(dispatcher: Inject<Dispatcher>, request: AxumRequest) -> Response {
+pub async fn create(
+    dispatcher: Inject<Dispatcher>,
+    auth: Inject<AuthConfig>,
+    request: AxumRequest,
+) -> Response {
+    // Authentication gate, before anything else: no content-type check
+    // and no body read (the 1 MiB transport cap below included) happens
+    // ahead of it, so an unauthenticated oversized body is a 401, never
+    // a 413, and rejected requests send nothing. The framework's
+    // `LimitBody` is disabled for this application (see
+    // `application.rs`) precisely so its routing-time length check
+    // cannot preempt this gate; the transport cap is enforced after
+    // authentication, when the body is read.
+    if auth.is_enabled() && !auth.authorizes(presented_bearer_token(&request).as_deref()) {
+        return unauthorized_response();
+    }
     let content_type = request
         .headers()
         .get("content-type")
@@ -167,4 +238,50 @@ pub async fn create(dispatcher: Inject<Dispatcher>, request: AxumRequest) -> Res
         "notification batch completed"
     );
     (StatusCode::OK, Json(BatchBody { results })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_extraction_accepts_only_well_formed_headers() {
+        assert_eq!(
+            extract_bearer_token("Bearer synthetic-token"),
+            Some("synthetic-token")
+        );
+        assert_eq!(
+            extract_bearer_token("bearer synthetic-token"),
+            Some("synthetic-token")
+        );
+        assert_eq!(
+            extract_bearer_token("BEARER synthetic-token"),
+            Some("synthetic-token")
+        );
+
+        for malformed in [
+            "",
+            "Bearer",
+            "Bearer ",
+            "Bearer  synthetic-token",
+            "Bearer synthetic-token extra",
+            "Bearer\tsynthetic-token",
+            "Basic synthetic-token",
+            "synthetic-token",
+            "Bearer synthetic token",
+            " Bearer synthetic-token",
+        ] {
+            assert_eq!(extract_bearer_token(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn unauthorized_response_is_uniform() {
+        let response = unauthorized_response();
+        assert_eq!(response.status().as_u16(), 401);
+        assert_eq!(
+            response.headers()["www-authenticate"],
+            laravel::axum::http::HeaderValue::from_static("Bearer")
+        );
+    }
 }
