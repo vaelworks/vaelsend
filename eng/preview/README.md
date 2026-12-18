@@ -67,8 +67,13 @@ Key properties:
   `/data`, fixed name, preserved across every rollback (see below).
 - **System-admin-only, root-run, from protected staging.** Only
   `system-admin` deploys — running Compose as root from
-  `/etc/neotales/vaelsend-preview/` (root:root, mode `0700`) holding
-  only reviewed files copied from the reviewed commit. No other
+  `/etc/neotales/vaelsend-preview/` (root:root, mode `0700`). The
+  build context is a physically separate, versioned, secret-free copy
+  (`build-<reviewed-revision>/`: compose file, Dockerfiles,
+  `nginx.conf`, `.dockerignore`, staged binaries, `ui-build/` only —
+  no `.env`, config, or secret files inside it, ever). Protected
+  files sit outside that context as siblings in the same parent,
+  referenced by absolute paths via an explicit `--env-file`. No other
   account runs these Compose commands, and nothing is edited in place
   on the VM.
 - **Secret files mount separately from the TOML**: a mandatory
@@ -88,6 +93,7 @@ Key properties:
 | `Dockerfile.proxy` | Static UI + `nginx.conf` on digest-pinned `nginx:1.28-alpine`, uid 101. |
 | `Dockerfile.fixture` | Prebuilt `fixture_receiver` for the `synthetic` profile, loopback bind only. |
 | `nginx.conf` | Edge proxy: static UI, admin allowlist, refusal of everything else, CSP, no access logs. |
+| `.dockerignore` | Deny-by-default build context: permits only the exact Dockerfiles, `nginx.conf`, the two staged binaries, and `ui-build/` assets. |
 | `preflight.vts` | Static validator (VaelJS): no Docker, no network. See below. |
 | `.env.example` | Operator environment variable names; values derived at deploy time. |
 
@@ -145,11 +151,17 @@ non-executable staging. The runtime base must match the builder glibc:
 Rust 1.100 on Debian 13 (`debian:trixie-slim`), not bookworm.
 
 This local staging is unprivileged simulation only. For the actual
-deployment, `system-admin` copies the reviewed `eng/preview/` files,
-the staged artifacts, and `ui-build/` into the protected staging
-directory `/etc/neotales/vaelsend-preview/` (root:root, mode `0700`),
-verifies their hashes against the deployment log, and only then runs
-Compose as root from there — reviewed files only, no ad-hoc VM edits.
+deployment, `system-admin` copies the reviewed public inputs —
+`compose.yaml`, the three `Dockerfile.*`, `nginx.conf`, and
+`.dockerignore`, plus the staged artifacts and `ui-build/` — into a
+versioned, secret-free build directory
+`/etc/neotales/vaelsend-preview/build-<reviewed-revision>/` under the
+protected parent (root:root, mode `0700`), and verified hashes against
+the deployment log. That directory is the only Compose build context:
+no filled `.env`, operator config, or secret files are ever copied
+inside it; those stay outside the build context as siblings in the
+parent, referenced by absolute paths. A pre-build listing gate (Deploy
+section) proves the separation before any image build runs.
 
 ## Operator config contract (mounted later by system-admin)
 
@@ -217,9 +229,10 @@ its contents; this plan names **properties**, never values:
   destination allowlist: review/edit only, cannot send or replay) and
   `preview-sender` (role sender, `send` scope only, allowlist limited
   to the synthetic destinations above). Credentials resolve at startup
-  from files in the mounted secrets directory; the deployer never
-  receives a credential value (verification borrows the preview-admin
-  credential from system-admin at check time only);
+  from files in the mounted secrets directory. Only system-admin
+  performs credentialed verification, and no credential value is ever
+  disclosed to anyone else — verification runs in the protected parent
+  with header files that never leave it;
 - any persistence/history path under `/data` (the named volume);
 - delivery bounds kept small (`timeout_ms`, `max_concurrency` within
   the server's own validated limits).
@@ -229,15 +242,24 @@ the parent is root-only, the projected directory/files belong to the
 container uid):
 
 ```text
-/etc/neotales/vaelsend-preview/     root:root  0700
-├── vaelsend.toml                    uid 10001  0400
-└── vaelsend-secrets/                uid 10001  0500
-    ├── preview-admin-token          uid 10001  0400
-    └── preview-sender-token         uid 10001  0400
+/etc/neotales/vaelsend-preview/          root:root  0700
+├── build-<reviewed-revision>/           root:root  0750   <- secret-free build context
+│   ├── compose.yaml
+│   ├── Dockerfile.server / Dockerfile.proxy / Dockerfile.fixture
+│   ├── nginx.conf, .dockerignore
+│   ├── artifacts/vaelsend-server, artifacts/fixture_receiver
+│   └── ui-build/
+├── .env                                 root:root  0600   <- explicit --env-file (absolute)
+├── vaelsend.toml                        uid 10001  0400   <- sibling, outside context
+└── vaelsend-secrets/                    uid 10001  0500   <- sibling, outside context
+    ├── preview-admin-token              uid 10001  0400
+    └── preview-sender-token             uid 10001  0400
 ```
 
-(The filled `.env` likewise lives only in this parent, root:root
-`0600`; argv and logs never carry values from any of these files.)
+Protected files are siblings **outside the build context**, referenced
+by the absolute paths in the `--env-file` env (never copied into
+`build-<reviewed-revision>/`); argv and logs never carry values from
+any of these files.
 
 **Referenced secret files live in a separate read-only directory.**
 TOML `*_file` references (each application credential's `token_file`
@@ -308,11 +330,12 @@ forwarding `Authorization` to loopback Rust and nowhere else.
 ### 2. Baseline, capacity, and route (on the Traefik VM, system-admin only, root-run)
 
 Every command in this section (and Deploy/Verification/Rollback) is run
-by `system-admin` only, as root, from the protected staging directory
-`/etc/neotales/vaelsend-preview/` (reviewed files only, filled `.env`
-root-only `0600` alongside), with the eng/vars-derived host in
-`VAELSEND_PREVIEW_HOST`. No other account runs Compose here. Stop at
-the first failed gate.
+by `system-admin` only, as root, from the versioned secret-free build
+directory `/etc/neotales/vaelsend-preview/build-<reviewed-revision>/`,
+with the eng/vars-derived host and absolute protected paths loaded via
+the explicit `--env-file /etc/neotales/vaelsend-preview/.env` (the
+filled env file is a sibling outside the context, root-only `0600`).
+No other account runs Compose here. Stop at the first failed gate.
 
 ```bash
 # Allocation sanity (fleet baseline: 12 GiB RAM / 128 GB disk VM).
@@ -349,7 +372,7 @@ sudo docker buildx imagetools inspect nginx:1.28-alpine
 # log from static preflight = stop and re-review.
 
 # Rendered config audit before anything starts.
-sudo docker compose config
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env config
 # Gates: no ports section anywhere; caps as documented; labels show
 # entrypoints=websecure, loadbalancer port 8081, and NO tls key;
 # host equals the eng/vars-derived value; secret mounts read-only.
@@ -377,13 +400,30 @@ closed on an unreadable or invalid token file.)
 
 ## Deploy
 
-System-admin only, root-run from the protected staging directory:
+System-admin only, root-run from the versioned secret-free build
+directory. Final pre-build gate first — prove the context contains
+only public inputs and that protected files are outside it as
+siblings referenced by absolute paths:
 
 ```bash
-sudo docker compose build
-sudo docker compose up -d
+cd /etc/neotales/vaelsend-preview/build-<reviewed-revision>
+find . -type f | sort
+# Gate: ONLY ./compose.yaml, ./Dockerfile.{server,proxy,fixture},
+# ./nginx.conf, ./.dockerignore, ./artifacts/vaelsend-server,
+# ./artifacts/fixture_receiver (synthetic profile only), and
+# ./ui-build/**. Any .env, vaelsend.toml, secret path, or other file
+# inside the context = stop, restage, re-verify. (.dockerignore is
+# the second barrier; this physical separation is the first.)
+test -f /etc/neotales/vaelsend-preview/vaelsend.toml \
+  && test -d /etc/neotales/vaelsend-preview/vaelsend-secrets \
+  && test -f /etc/neotales/vaelsend-preview/.env
+# Gate: protected siblings exist outside the context; Compose reaches
+# them only via the absolute paths in the explicit --env-file below.
+
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env build
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env up -d
 # Synthetic dispatch tests only:
-sudo docker compose --profile synthetic up -d
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env --profile synthetic up -d
 ```
 
 Re-running `up -d` against an unchanged stack is the no-op check: it
@@ -397,12 +437,14 @@ Run every row; any unexpected success on a refusal row, or any admin
 data without server-side authentication, means **roll back first,
 investigate second**.
 
-Credentials are protected input only: system-admin stages one-line
-header files in the protected parent (mode `0400`, e.g.
-`preview-admin.header` containing the `Authorization:` line), probes
-pass them with `curl -H @<file>` — no token value ever appears in
-argv, shell history, or logs — and the header files are deleted when
-the session ends. The bogus-token probe uses a synthetic fake value.
+Only system-admin performs credentialed verification, and no
+credential value is disclosed to anyone else. Credentials are
+protected input only: system-admin stages one-line header files in
+the protected parent (mode `0400`, e.g. `preview-admin.header`
+containing the `Authorization:` line), probes pass them with
+`curl -H @<file>` — no token value ever appears in argv, shell
+history, or logs — and the header files are deleted when the session
+ends. The bogus-token probe uses a synthetic fake value.
 
 ### Edge (through Traefik TLS, no `-k`)
 
@@ -415,7 +457,7 @@ the session ends. The bogus-token probe uses a synthetic fake value.
 | `GET /v1/admin/history` without `Authorization` | Proxy `401` with the generic JSON error; no upstream body |
 | `GET /v1/admin/history` with a bogus bearer token | Reaches Rust and is refused there with the uniform `401` (failed credential). A `200` here is a hard stop: server-side auth is missing |
 | `GET /v1/admin/history` with the preview-sender credential | Server `403` — sender actors are refused across the admin API (no admin role, no history scope), even though the proxy forwarded the header |
-| `GET /v1/admin/history` with the preview-admin credential (system-admin channel) | `200` admin data — the only positive admin probe in this list. A `503` here means no durable AdminStore is wired (fail-closed by design, see gaps): also a hard stop for this preview, not a pass |
+| `GET /v1/admin/history` with the preview-admin credential (system-admin only, protected header file) | `200` admin data — the only positive admin probe in this list. A `503` here means no durable AdminStore is wired (fail-closed by design, see gaps): also a hard stop for this preview, not a pass |
 | `DELETE /v1/admin/providers/<id>`, `POST /v1/admin/providers` (no id) | `405` / `404` at proxy |
 | `/v1/admin/history/`, `//v1/admin/history`, spellings with encoded slashes or dot segments, uppercase variants | Never proxied admin data (proxy refusal or SPA shell) |
 | `GET /v1/notifications-ish`, `/api/…`, arbitrary `/v1/*` | Refused (`404`); the SPA shell is acceptable, upstream JSON is not |
@@ -423,23 +465,23 @@ the session ends. The bogus-token probe uses a synthetic fake value.
 ### Inside the shared namespace (loopback only)
 
 ```bash
-sudo docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8082/healthz
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env exec vaelsend-proxy wget -qO- http://127.0.0.1:8082/healthz
 # 200 "ok" — internal listener only.
 
-sudo docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/up
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/up
 # 200 — Rust itself, reachable solely from inside the namespace.
 
 # First-start ownership/readability gates (metadata and exit codes only;
 # never cat a secret file to "check" it):
-sudo docker compose exec vaelsend-server test -w /data && echo "volume writable by uid 10001"
-sudo docker compose exec vaelsend-server test -r /run/secrets/vaelsend.toml && echo "toml readable"
-sudo docker compose exec vaelsend-server test -r /run/secrets/vaelsend-secrets/<attested-file-name>
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env exec vaelsend-server test -w /data && echo "volume writable by uid 10001"
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env exec vaelsend-server test -r /run/secrets/vaelsend.toml && echo "toml readable"
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env exec vaelsend-server test -r /run/secrets/vaelsend-secrets/<attested-file-name>
 # ^ repeat per attested referenced file (names only, from system-admin).
-sudo docker compose exec vaelsend-server ls -l /run/secrets/vaelsend.toml /run/secrets/vaelsend-secrets
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env exec vaelsend-server ls -l /run/secrets/vaelsend.toml /run/secrets/vaelsend-secrets
 # Names/sizes/modes only — this is the diagnostic if the uid/gid/mode
 # caveat above applies on this Compose version.
 
-sudo docker compose exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/v1/admin/history
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env exec vaelsend-proxy wget -qO- http://127.0.0.1:8080/v1/admin/history
 # Refused by the SERVER (401/403) with no Authorization header sent:
 # proves server-side auth does not trust the loopback peer.
 ```
@@ -449,10 +491,10 @@ root instead of copy-up from the image — stop the stack, fix ownership
 once with the pinned runtime image, and re-probe before proceeding:
 
 ```bash
-sudo docker compose stop vaelsend-server vaelsend-proxy
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env stop vaelsend-server vaelsend-proxy
 sudo docker run --rm -v vaelsend-preview-data:/data --entrypoint chown \
   "$VAELSEND_RUNTIME_IMAGE" 10001:10001 /data
-sudo docker compose up -d
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env up -d
 ```
 
 Never "fix" a mount by widening permissions to world-writable or
@@ -461,7 +503,7 @@ world-readable; fix ownership to uid/gid 10001 instead.
 ### Off-namespace refusals
 
 ```bash
-sudo docker compose ps
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env ps
 sudo docker port vaelsend-preview-server || true
 sudo docker port vaelsend-preview-proxy || true
 # Both empty: no host port is published by this stack.
@@ -482,7 +524,7 @@ Authorization value can be logged by that layer; the Rust server logs
 no header values either. Confirm without printing secrets into tickets:
 
 ```bash
-sudo docker compose logs --since 10m 2>/dev/null | grep -ci authorization
+sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env logs --since 10m 2>/dev/null | grep -ci authorization
 # Gate: 0. Never paste raw logs anywhere; counts and redacted excerpts only.
 ```
 
@@ -497,13 +539,13 @@ directory, in order:
    router disappears from the edge immediately:
 
    ```bash
-   sudo docker compose stop vaelsend-server vaelsend-proxy
+   sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env stop vaelsend-server vaelsend-proxy
    ```
 
 2. **Stop the stack without touching data:**
 
    ```bash
-   sudo docker compose --profile synthetic down
+   sudo docker compose --env-file /etc/neotales/vaelsend-preview/.env --profile synthetic down
    ```
 
    `down` **without `-v`** keeps the named volume. Never run
